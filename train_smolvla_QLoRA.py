@@ -1,31 +1,32 @@
-import json
 import math
-from pathlib import Path
+import shutil
+import signal
 import sys
+from pathlib import Path
 
 import bitsandbytes as bnb
 import torch
-import torch.nn as nn
-from peft import LoraConfig, TaskType, get_peft_model, PeftModel
-from torch.utils.data import DataLoader
-
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.policies.factory import make_pre_post_processors
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+from peft import LoraConfig, PeftModel, get_peft_model
+from torch import nn
+from torch.utils.data import DataLoader
 
 BASE_MODEL_ID = "lerobot/smolvla_base"
 DATASET_ID = "lerobot/libero"
 OUTPUT_DIR = Path("./outputs/smolvla_qlora_libero")
 
-BATCH_SIZE = 16  # Adjust to 8 or 16 on RTX 3080 (10GB VRAM) with grad_accum
-GRAD_ACCUM_STEPS = 4  # Effective batch size = 64 (matches SmolVLA paper)
-MAX_STEPS = 10_000  # 10k-20k optimizer steps for full LIBERO; use 500 for smoke test
-LEARNING_RATE = 1e-4  # Standard LoRA/QLoRA LR (10x higher than full fine-tuning)
+BATCH_SIZE = 16
+GRAD_ACCUM_STEPS = 4
+MAX_STEPS = 10_000
+LEARNING_RATE = 1e-4
 WARMUP_STEPS = 500
-SAVE_EVERY_STEPS = 2500
+SAVE_EVERY_STEPS = 1000  # 2500 takes too long about 20 minutes
 LOG_EVERY_STEPS = 50
 
 DRY_RUN = "--dry-run" in sys.argv
+NO_RESUME = "--no-resume" in sys.argv
 EPISODES = [0, 1, 2, 3] if DRY_RUN else None
 
 if DRY_RUN:
@@ -41,7 +42,6 @@ LORA_R = 16
 LORA_ALPHA = 32
 LORA_DROPOUT = 0.05
 
-
 TRAINABLE_HEAD_PREFIXES = (
     "model.state_proj",
     "model.action_in_proj",
@@ -49,6 +49,26 @@ TRAINABLE_HEAD_PREFIXES = (
     "model.action_time_mlp_in",
     "model.action_time_mlp_out",
 )
+
+_STOP_REQUESTED = False
+
+
+def _handle_signal(signum, frame):
+    """
+    Handle SIGTERM & SIGWARN
+    UCD Hive HPC sends SIGTERM before SIGKILL when we are about to run out of time
+    """
+    global _STOP_REQUESTED
+    print(
+        f"\nReceived signal {signum}. Saving checkpoint after current step...",
+        flush=True,
+    )
+    _STOP_REQUESTED = True
+
+
+def register_signal_handlers():
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1):
+        signal.signal(sig, _handle_signal)
 
 
 def replace_linear_with_4bit(
@@ -60,7 +80,6 @@ def replace_linear_with_4bit(
         if any(full_name.startswith(p) for p in skip_prefixes):
             continue
 
-        # only quantize linear layer modules
         if isinstance(child, nn.Linear):
             in_features = child.in_features
             out_features = child.out_features
@@ -91,111 +110,156 @@ def replace_linear_with_4bit(
                 )
 
             setattr(module, name, newly_quantized_layer)
-
-        # recursively inspect child features
         else:
             replace_linear_with_4bit(child, skip_prefixes, full_name)
 
 
-# def build_delta_timestamps(policy_cfg, fps: int) -> dict[str, list[float]]:
-
-#     delta_timestamps = {}
-#     if getattr(policy_cfg, "action_delta_indices", None) is not None:
-#         delta_timestamps["action"] = [i / fps for i in policy_cfg.action_delta_indices]
-#     if getattr(policy_cfg, "observation_delta_indices", None):
-#         for key in policy_cfg.image_features:
-#             delta_timestamps[key] = [
-#                 i / fps for i in policy_cfg.observation_delta_indices
-#             ]
-#     return delta_timestamps
-
-
 def build_delta_timestamps(policy_cfg, fps: float):
     chunk_size = getattr(policy_cfg, "chunk_size", None)
-
     if chunk_size is None:
         chunk_size = getattr(policy_cfg, "n_action_steps", 50)
-
     return {"action": [step_idx / fps for step_idx in range(chunk_size)]}
 
 
-def save_qlora_checkpoint(
-    policy: SmolVLAPolicy, preprocess, postprocess, save_dir: Path
-):
-    save_dir.mkdir(parents=True, exist_ok=True)
-    # 1. Save LoRA adapter weights + adapter_config.json
-    policy.model.vlm_with_expert.save_pretrained(save_dir / "lora_adapter")
+def find_latest_checkpoint(output_dir: Path) -> Path | None:
+    """
+    Find the highest-step checkpoint
+    (supports both old checkpoint method and new checkpoint method).
+    """
+    if not output_dir.exists():
+        return None
 
-    # 2. Save unquantized projection heads
+    candidates = []
+    for path in output_dir.iterdir():
+        if not path.is_dir() or not path.name.startswith("step_"):
+            continue
+        if (
+            not (path / "lora_adapter").exists()
+            or not (path / "trainable_heads.pt").exists()
+        ):
+            continue
+        try:
+            step = int(path.name.split("_", 1)[1])
+            candidates.append((step, path))
+        except ValueError:
+            continue
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0])
+    return candidates[-1][1]
+
+
+def save_qlora_checkpoint(
+    policy: SmolVLAPolicy,
+    preprocess,
+    postprocess,
+    save_dir: Path,
+    optimizer: torch.optim.Optimizer | None = None,  # save AdamW states
+    scheduler: torch.optim.lr_scheduler.LRScheduler
+    | None = None,  # save schedule states
+    opt_step: int = 0,
+):
+    tmp_dir = save_dir.parent / f".{save_dir.name}.tmp"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    policy.model.vlm_with_expert.save_pretrained(tmp_dir / "lora_adapter")
+
     head_state = {
         k: v.detach().cpu()
         for k, v in policy.state_dict().items()
         if any(k.startswith(p) for p in TRAINABLE_HEAD_PREFIXES)
     }
-    torch.save(head_state, save_dir / "trainable_heads.pt")
+    torch.save(head_state, tmp_dir / "trainable_heads.pt")
 
-    # 3. Save policy config & processor pipelines (with LIBERO dataset stats)
-    policy.config.save_pretrained(save_dir)
-    preprocess.save_pretrained(save_dir)
-    postprocess.save_pretrained(save_dir)
-    print(f"Saved QLoRA checkpoint to {save_dir}")
+    policy.config.save_pretrained(tmp_dir)
+    preprocess.save_pretrained(tmp_dir)
+    postprocess.save_pretrained(tmp_dir)
+
+    if optimizer is not None and scheduler is not None:
+        training_state = {
+            "opt_step": opt_step,
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "cpu_rng_state": torch.get_rng_state(),
+            "cuda_rng_state": torch.cuda.get_rng_state()
+            if torch.cuda.is_available()
+            else None,
+        }
+        torch.save(training_state, tmp_dir / "training_state.pt")
+
+    print(f"Saved QLoRA checkpoint to {save_dir} (step {opt_step})", flush=True)
 
 
 def main():
-    assert torch.cuda.is_available(), (
-        "QLoRA training requires a CUDA GPU (e.g., RTX 3080)."
-    )
+    assert torch.cuda.is_available(), "QLoRA training requires a CUDA GPU."
+    register_signal_handlers()
     device = torch.device("cuda")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1. Load pretrained base policy
-    print(f"Loading base policy: {BASE_MODEL_ID}")
-    policy = SmolVLAPolicy.from_pretrained(BASE_MODEL_ID)
-    policy.config.n_action_steps = 10  # Match closed-loop eval chunk execution
+    # resume from latest from output_{step_count}
+    resume_dir = None if NO_RESUME else find_latest_checkpoint(OUTPUT_DIR)
+    if resume_dir is not None:
+        print(f"Found checkpoint to recover: {resume_dir}", flush=True)
 
-    # 2. Load LIBERO dataset with action-chunk delta timestamps
-    # temp_ds = LeRobotDataset(DATASET_ID)
-    # delta_timestamps = build_delta_timestamps(policy.config, temp_ds.fps)
-    # dataset = LeRobotDataset(DATASET_ID, delta_timestamps=delta_timestamps)
+    # Load pretrained base policy
+    print(f"Loading base policy: {BASE_MODEL_ID}", flush=True)
+    policy = SmolVLAPolicy.from_pretrained(BASE_MODEL_ID)
+    policy.config.n_action_steps = 10
+
+    # Load LIBERO dataset
     temp_ds = LeRobotDataset(DATASET_ID, episodes=EPISODES)
     delta_timestamps = build_delta_timestamps(policy.config, temp_ds.fps)
     dataset = LeRobotDataset(
         DATASET_ID, episodes=EPISODES, delta_timestamps=delta_timestamps
     )
 
-    # 3. Build preprocessor/postprocessor using LIBERO dataset statistics
+    # Build preprocessor/postprocessor
     preprocess, postprocess = make_pre_post_processors(
         policy.config,
         BASE_MODEL_ID,
         dataset_stats=dataset.meta.stats,
         preprocessor_overrides={"device_processor": {"device": str(device)}},
     )
-    print("Quantizing backbone Linear layers to 4-bit NF4...")
+
+    # Quantize to 4 bit
+    print("Quantizing backbone Linear layers to 4-bit NF4...", flush=True)
     replace_linear_with_4bit(policy, skip_prefixes=TRAINABLE_HEAD_PREFIXES)
 
-    # 5. Freeze base parameters, inject LoRA into VLM + Action Expert, unfreeze I/O heads
     for param in policy.parameters():
         param.requires_grad = False
 
-    lora_config = LoraConfig(
-        r=LORA_R,
-        lora_alpha=LORA_ALPHA,
-        target_modules=[
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-        ],
-        lora_dropout=LORA_DROPOUT,
-        bias="none",
-        # task_type=TaskType.FEATURE_EXTRACTION, LETS SEE WHAT HAPPENS
-    )
-    policy.model.vlm_with_expert = get_peft_model(
-        policy.model.vlm_with_expert, lora_config
-    )
+    if resume_dir is not None:
+        policy.model.vlm_with_expert = PeftModel.from_pretrained(
+            policy.model.vlm_with_expert,
+            resume_dir / "lora_adapter",
+            is_trainable=True,
+        )
+        head_state = torch.load(
+            resume_dir / "trainable_heads.pt", map_location="cpu", weights_only=True
+        )
+        policy.load_state_dict(head_state, strict=False)
+    else:
+        lora_config = LoraConfig(
+            r=LORA_R,
+            lora_alpha=LORA_ALPHA,
+            target_modules=[
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "gate_proj",
+                "up_proj",
+                "down_proj",
+            ],
+            lora_dropout=LORA_DROPOUT,
+            bias="none",
+        )
+        policy.model.vlm_with_expert = get_peft_model(
+            policy.model.vlm_with_expert, lora_config
+        )
 
     for name, param in policy.named_parameters():
         if any(name.startswith(p) for p in TRAINABLE_HEAD_PREFIXES):
@@ -205,7 +269,6 @@ def main():
     policy.to(device)
     policy.model.vlm_with_expert.print_trainable_parameters()
 
-    # 6. Optimizer & cosine LR schedule
     trainable_params = [p for p in policy.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=LEARNING_RATE, weight_decay=1e-4)
 
@@ -217,6 +280,35 @@ def main():
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
+    opt_step = 0
+    if resume_dir is not None:
+        # Not present in initial training run
+        state_file = resume_dir / "training_state.pt"
+        if state_file.exists():
+            train_state = torch.load(state_file, map_location="cpu", weights_only=False)
+            optimizer.load_state_dict(train_state["optimizer"])
+            scheduler.load_state_dict(train_state["scheduler"])
+            opt_step = train_state["opt_step"]
+            # store the rng state seed of the cuda gpu stochastic operations
+            torch.set_rng_state(train_state["cpu_rng_state"])
+
+            # dataloader has some rng, try to use that in training
+            if train_state.get("cuda_rng_state") is not None:
+                torch.cuda.set_rng_state(train_state["cuda_rng_state"])
+            print(f"Restored full state at step {opt_step}.", flush=True)
+        else:
+            # Sadly we got to work with limited information from previous script
+            # we do not have access to optimizer,schedule or training state
+            opt_step = int(resume_dir.name.split("_", 1)[1])
+            scheduler.last_epoch = opt_step
+            for param_group, lr in zip(optimizer.param_groups, scheduler.get_lr()):
+                param_group["lr"] = lr
+            print(
+                f"Recovered checkpoint with old method at step {opt_step} "
+                f"(LR={optimizer.param_groups[0]['lr']:.2e}, fresh optimizer state).",
+                flush=True,
+            )
+
     dataloader = DataLoader(
         dataset,
         batch_size=BATCH_SIZE,
@@ -226,10 +318,8 @@ def main():
         drop_last=True,
     )
 
-    # 7. Training loop
     policy.train()
     optimizer.zero_grad()
-    opt_step = 0
     micro_step = 0
     running_loss = 0.0
     RENAME_MAP = {
@@ -237,8 +327,8 @@ def main():
         "observation.images.image2": "observation.images.camera2",
     }
 
-    print(f"Starting QLoRA training for {MAX_STEPS} optimizer steps...")
-    while opt_step < MAX_STEPS:
+    print(f"Starting QLoRA training from step {opt_step} to {MAX_STEPS}...", flush=True)
+    while opt_step < MAX_STEPS and not _STOP_REQUESTED:
         for raw_batch in dataloader:
             batch = preprocess(raw_batch)
 
@@ -254,10 +344,6 @@ def main():
             running_loss += loss.item()
             micro_step += 1
 
-            for src_key, dst_key in RENAME_MAP.items():
-                if src_key in batch and dst_key not in batch:
-                    batch[dst_key] = batch[src_key]
-
             if micro_step % GRAD_ACCUM_STEPS == 0:
                 torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
                 optimizer.step()
@@ -272,27 +358,49 @@ def main():
                         f"Step {opt_step}/{MAX_STEPS} | "
                         f"Flow-Matching Loss: {avg_loss:.4f} | "
                         f"LR: {scheduler.get_last_lr()[0]:.2e} | "
-                        f"Peak VRAM: {vram_gb:.2f} GB"
+                        f"Peak VRAM: {vram_gb:.2f} GB",
+                        flush=True,
                     )
                     running_loss = 0.0
 
                 if opt_step % SAVE_EVERY_STEPS == 0:
                     save_qlora_checkpoint(
-                        policy, preprocess, postprocess, OUTPUT_DIR / f"step_{opt_step}"
+                        policy,
+                        preprocess,
+                        postprocess,
+                        OUTPUT_DIR / f"step_{opt_step}",
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        opt_step=opt_step,
                     )
+
+                # SIGTERM/SIGWARN before SIGKILL (interactive sessions)
+                if _STOP_REQUESTED:
+                    save_qlora_checkpoint(
+                        policy,
+                        preprocess,
+                        postprocess,
+                        OUTPUT_DIR / f"step_{opt_step}",
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        opt_step=opt_step,
+                    )
+                    print("Cleanly exited after emergency checkpoint.", flush=True)
+                    return
 
                 if opt_step >= MAX_STEPS:
                     break
 
-            # Debugging
-            print(
-                f"micro_step={micro_step}, opt_step={opt_step}, loss={loss.item():.4f}",
-                flush=True,
-            )
-
-    save_qlora_checkpoint(
-        policy, preprocess, postprocess, OUTPUT_DIR / "checkpoint_final"
-    )
+    if opt_step >= MAX_STEPS:
+        save_qlora_checkpoint(
+            policy,
+            preprocess,
+            postprocess,
+            OUTPUT_DIR / "checkpoint_final",
+            optimizer=optimizer,
+            scheduler=scheduler,
+            opt_step=opt_step,
+        )
 
 
 if __name__ == "__main__":
