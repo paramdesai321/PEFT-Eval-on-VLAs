@@ -41,9 +41,10 @@ format = "ruff format ."
 register-cuda-kernel = 'python3 -m ipykernel install --user --name="ecs-271" --display-name="Python (Pixi CUDA)"'
 
 # Runners
-test-smol-vla-peft-rl = "python3 -m smol-vla-peft-rl"
+test-smol-vla-simul= "python3 -m smol-vla-dry-run-simul"
 test-smol-vla-peft2 = "python3 -m smolVLA_PEFT_ver2"
-train_smolvla_QLoRA = "python3 -m train_smolvla_QLoRA"
+train_smolvla_QLoRA_train = "python3 -m train_smolvla_QLoRA"
+train_smolvla_QLoRA_simul = "python3 -m SmolVLA_QLoRA_closed_loop_sim"
 
 
 # --- CUDA Feature ---

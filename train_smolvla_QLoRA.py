@@ -391,16 +391,16 @@ def main():
                 if opt_step >= MAX_STEPS:
                     break
 
-    if opt_step >= MAX_STEPS:
-        save_qlora_checkpoint(
-            policy,
-            preprocess,
-            postprocess,
-            OUTPUT_DIR / "checkpoint_final",
-            optimizer=optimizer,
-            scheduler=scheduler,
-            opt_step=opt_step,
-        )
+    
+    save_qlora_checkpoint(
+        policy,
+        preprocess,
+        postprocess,
+        OUTPUT_DIR / "checkpoint_final",
+        optimizer=optimizer,
+        scheduler=scheduler,
+        opt_step=opt_step,
+    )
 
 
 if __name__ == "__main__":
