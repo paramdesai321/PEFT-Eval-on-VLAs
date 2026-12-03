@@ -29,14 +29,14 @@ DATASET_ID = "lerobot/libero"
 OUTPUT_DIR = Path("outputs/smolvla_phase_lora_libero")
 CKPT_PATH = OUTPUT_DIR / "checkpoint_final.pt"
 BEST_CKPT_PATH = OUTPUT_DIR / "checkpoint_best.pt"
-BATCH_SIZE = 2
-MAX_STEPS = 100
+BATCH_SIZE = 3
+MAX_STEPS = 12000
 LEARNING_RATE = 1e-4
 SPLIT_SEED = 43
-VAL_EVERY_STEPS = 100
-SAVE_EVERY_STEPS = 100
+VAL_EVERY_STEPS = 250
+SAVE_EVERY_STEPS = 250
 LOG_EVERY_STEPS = 20
-NUM_WORKERS = 0  # safe default for local and HPC runs
+NUM_WORKERS = 2  # safe default for local and HPC runs
 
 _STOP_REQUESTED = False
 
