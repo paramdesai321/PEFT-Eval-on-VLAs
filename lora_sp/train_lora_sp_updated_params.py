@@ -22,6 +22,8 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
+from tqdm import tqdm
+
 lora_sp_root = Path("/home/jet/UCDavis/ECS_271/LoRA-SP")
 if str(lora_sp_root) not in sys.path:
     sys.path.insert(0, str(lora_sp_root))
@@ -58,7 +60,7 @@ STATS_DIR = Path("./outputs/training")
 # Parameters for Training
 BATCH_SIZE = 4 
 GRAD_ACCUM_STEPS = 8
-MAX_STEPS =10000  # to a higher value like 5000 or 10000
+MAX_STEPS =5000  # to a higher value like 5000 or 10000
 LEARNING_RATE = 1e-4
 WARMUP_STEPS = 500  # number of warmup steps for learning rate
 SPLIT_SEED = 43  # set to random number
@@ -76,30 +78,30 @@ DRY_RUN = "--dry-run" in sys.argv
 NO_RESUME = "--no-resume" in sys.argv
 EPISODES = [0, 1, 2, 3] if DRY_RUN else None
 
-# if DRY_RUN:
-#     OUTPUT_DIR = Path("./outputs/smolvla_lora_sp_dry_run")
-#     BATCH_SIZE = 4
-#     GRAD_ACCUM_STEPS = 2
-#     MAX_STEPS = 20
-#     WARMUP_STEPS = 5
-#     SAVE_EVERY_STEPS = 20
-#     LOG_EVERY_STEPS = 5
-#     VALIDATION_LOSS_INTERVAL = 10
-#     ACTION_METRIC_LOSS_INTERVAL = 10
-#     MAX_TEST_BATCHES = 5
-#     MAX_VAL_BATCHES = 20
 if DRY_RUN:
-    OUTPUT_DIR = Path("./outputs/smolvla_lora_sp_30m_run")
+    OUTPUT_DIR = Path("./outputs/smolvla_lora_sp_dry_run")
     BATCH_SIZE = 4
-    GRAD_ACCUM_STEPS = 8
-    MAX_STEPS = 600  # Adjust up/down after checking time per 50 steps
-    WARMUP_STEPS = 50
-    SAVE_EVERY_STEPS = 200
-    LOG_EVERY_STEPS = 25
-    VALIDATION_LOSS_INTERVAL = 300
-    ACTION_METRIC_LOSS_INTERVAL = 100
-    MAX_TEST_BATCHES = 25
-    MAX_VAL_BATCHES = 100
+    GRAD_ACCUM_STEPS = 2
+    MAX_STEPS = 20
+    WARMUP_STEPS = 5
+    SAVE_EVERY_STEPS = 20
+    LOG_EVERY_STEPS = 5
+    VALIDATION_LOSS_INTERVAL = 10
+    ACTION_METRIC_LOSS_INTERVAL = 10
+    MAX_TEST_BATCHES = 5
+    MAX_VAL_BATCHES = 20
+# if DRY_RUN:
+#     OUTPUT_DIR = Path("./outputs/smolvla_lora_sp_30m_run")
+#     BATCH_SIZE = 4
+#     GRAD_ACCUM_STEPS = 8
+#     MAX_STEPS = 600  # Adjust up/down after checking time per 50 steps
+#     WARMUP_STEPS = 50
+#     SAVE_EVERY_STEPS = 200
+#     LOG_EVERY_STEPS = 25
+#     VALIDATION_LOSS_INTERVAL = 300
+#     ACTION_METRIC_LOSS_INTERVAL = 100
+#     MAX_TEST_BATCHES = 25
+#     MAX_VAL_BATCHES = 100
 
 LORA_SP_R = 16
 LORA_SP_ALPHA = 32
@@ -390,13 +392,13 @@ def compute_action_metrics(raw_policy, batch, device):
     finally:
         raw_policy.train(was_training)
 
-
 def validate_smolvla(
     raw_policy,
     validation_dataloader,
     validation_dataset_preprocessor,
     device: torch.device,
     max_batches: int | None = MAX_VAL_BATCHES,
+    rank: int = 0,
 ) -> float:
     print("Validating Model", flush=True)
     was_training = raw_policy.training
@@ -404,29 +406,50 @@ def validate_smolvla(
 
     total_loss = 0.0
     total_samples = 0
+    total_batches = (
+        min(len(validation_dataloader), max_batches)
+        if max_batches is not None
+        else len(validation_dataloader)
+    )
+
     amp_context = (
         torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16)
         if device.type == "cuda"
         else nullcontext()
     )
-    with torch.inference_mode():
-        for batch_idx, raw_batch in enumerate(validation_dataloader):
-            if max_batches is not None and batch_idx >= max_batches:
-                break
-            batch = _normalize_batch(raw_batch, validation_dataset_preprocessor, device)
 
-            with amp_context:
-                outputs = raw_policy(batch)
-                loss = outputs[0] if isinstance(outputs, tuple) else outputs
-                batch_size = batch["action"].shape[0]
-                total_loss += loss.detach().float().item() * batch_size
-                total_samples += batch_size
+    val_pbar = tqdm(
+        total=total_batches,
+        desc="Validation",
+        unit="batch",
+        disable=not is_main_process(rank),
+        leave=False,
+        dynamic_ncols=True,
+    )
+
+    try:
+        with torch.inference_mode():
+            for batch_idx, raw_batch in enumerate(validation_dataloader):
+                if max_batches is not None and batch_idx >= max_batches:
+                    break
+                batch = _normalize_batch(raw_batch, validation_dataset_preprocessor, device)
+
+                with amp_context:
+                    outputs = raw_policy(batch)
+                    loss = outputs[0] if isinstance(outputs, tuple) else outputs
+                    batch_size = batch["action"].shape[0]
+                    total_loss += loss.detach().float().item() * batch_size
+                    total_samples += batch_size
+                val_pbar.set_postfix(val_loss=f"{total_loss / max(1, total_samples):.4f}")
+                val_pbar.update(1)
+    finally:
+        val_pbar.close()
 
     raw_policy.train(was_training)
     return total_loss / max(1, total_samples)
 
 
-def test_smolvla(raw_policy: SmolVLAPolicy, episodes, num_workers, device: torch.device):
+def test_smolvla(raw_policy: SmolVLAPolicy, episodes, num_workers, device: torch.device, rank: int = 0):
     test_meta_dataset = LeRobotDataset(DATASET_ID, episodes=episodes)
     test_dataset = LeRobotDataset(
         DATASET_ID,
@@ -452,6 +475,11 @@ def test_smolvla(raw_policy: SmolVLAPolicy, episodes, num_workers, device: torch
         dataset_stats=test_dataset.meta.stats,
         preprocessor_overrides={"device_processor": {"device": str(device)}},
     )
+    total_batches = (
+        min(len(test_dataloader), MAX_TEST_BATCHES)
+        if MAX_TEST_BATCHES is not None
+        else len(test_dataloader)
+    )
 
     test_stats = Evaluation_Statistics(total_steps=0)
     total_loss = 0.0
@@ -467,46 +495,63 @@ def test_smolvla(raw_policy: SmolVLAPolicy, episodes, num_workers, device: torch
         if (device.type == "cuda" and torch.cuda.is_bf16_supported())
         else torch.float32
     )
+    test_pbar = tqdm(
+        total=total_batches,
+        desc="Test Eval",
+        unit="batch",
+        disable=not is_main_process(rank),
+        leave=False,
+        dynamic_ncols=True,
+    )
 
-    with torch.inference_mode():
-        for batch_index, raw_batch in enumerate(test_dataloader):
-            batch = _normalize_batch(raw_batch, test_preprocessor, device)
+    try:
+        with torch.inference_mode():
+            for batch_index, raw_batch in enumerate(test_dataloader):
+                batch = _normalize_batch(raw_batch, test_preprocessor, device)
 
-            amp_context = (
-                torch.amp.autocast(device_type=device.type, dtype=target_dtype)
-                if device.type == "cuda"
-                else nullcontext()
-            )
+                amp_context = (
+                    torch.amp.autocast(device_type=device.type, dtype=target_dtype)
+                    if device.type == "cuda"
+                    else nullcontext()
+                )
 
-            with amp_context:
-                outputs = raw_policy(batch)
-                loss = outputs[0] if isinstance(outputs, tuple) else outputs
+                with amp_context:
+                    outputs = raw_policy(batch)
+                    loss = outputs[0] if isinstance(outputs, tuple) else outputs
 
-            action_mse, action_mae = compute_action_metrics(raw_policy, batch, device)
+                action_mse, action_mae = compute_action_metrics(raw_policy, batch, device)
 
-            loss_value = loss.detach().float().item()
-            batch_size = batch["action"].shape[0]
+                loss_value = loss.detach().float().item()
+                batch_size = batch["action"].shape[0]
 
-            total_loss += loss_value * batch_size
-            total_samples += batch_size
-            test_stats.flow_matching_losses.append(loss_value)
+                total_loss += loss_value * batch_size
+                total_samples += batch_size
+                test_stats.flow_matching_losses.append(loss_value)
 
-            total_mse += action_mse * batch_size
-            total_mae += action_mae * batch_size
+                total_mse += action_mse * batch_size
+                total_mae += action_mae * batch_size
 
-            test_stats.action_mse_losses.append(action_mse)
-            test_stats.action_mae_losses.append(action_mae)
-            test_stats.action_metric_count += 1
+                test_stats.action_mse_losses.append(action_mse)
+                test_stats.action_mae_losses.append(action_mae)
+                test_stats.action_metric_count += 1
 
-            print(
-                f"Test Batch {batch_index + 1}/{len(test_dataloader)} | "
-                f"Loss: {loss_value:.6f} | "
-                f"MSE: {action_mse:.6f} | "
-                f"MAE: {action_mae:.6f}",
-                flush=True,
-            )
-            if MAX_TEST_BATCHES is not None and (batch_index + 1) >= MAX_TEST_BATCHES:
-                break
+                test_pbar.set_postfix(
+                    loss=f"{total_loss / max(1, total_samples):.4f}",
+                    mae=f"{total_mae / max(1, total_samples):.4f}",
+                )
+                test_pbar.update(1)
+
+                print(
+                    f"Test Batch {batch_index + 1}/{len(test_dataloader)} | "
+                    f"Loss: {loss_value:.6f} | "
+                    f"MSE: {action_mse:.6f} | "
+                    f"MAE: {action_mae:.6f}",
+                    flush=True,
+                )
+                if MAX_TEST_BATCHES is not None and (batch_index + 1) >= MAX_TEST_BATCHES:
+                    break
+    finally:
+        test_pbar.close()
 
     test_stats.avg_loss = total_loss / max(1, total_samples)
     if device.type == "cuda":
@@ -713,188 +758,207 @@ def train_smolvla(
         f"Starting LoRA-SP DDP training (world_size={world_size}) from step {opt_step} to {MAX_STEPS}...",
         rank,
     )
-    while opt_step < MAX_STEPS and not stop_synced:
-        if train_sampler is not None:
-            train_sampler.set_epoch(epoch)
-        epoch += 1
+    pbar = tqdm(
+        total=MAX_STEPS,
+        initial=opt_step,
+        desc="LoRA-SP Train",
+        unit="step",
+        disable=not is_main_process(rank),
+        dynamic_ncols=True,
+    )
+    try:
+        while opt_step < MAX_STEPS and not stop_synced:
+            if train_sampler is not None:
+                train_sampler.set_epoch(epoch)
+            epoch += 1
 
-        for raw_batch in train_dataloader:
-            if opt_step >= MAX_STEPS or stop_synced:
-                break
+            for raw_batch in train_dataloader:
+                if opt_step >= MAX_STEPS or stop_synced:
+                    break
 
-            batch = _normalize_batch(raw_batch, train_preprocess, device)
+                batch = _normalize_batch(raw_batch, train_preprocess, device)
 
-            is_accum_boundary = ((micro_step + 1) % GRAD_ACCUM_STEPS == 0)
-            sync_ctx = (
-                policy.no_sync()
-                if (is_distributed and not is_accum_boundary)
-                else nullcontext()
-            )
+                is_accum_boundary = ((micro_step + 1) % GRAD_ACCUM_STEPS == 0)
+                sync_ctx = (
+                    policy.no_sync()
+                    if (is_distributed and not is_accum_boundary)
+                    else nullcontext()
+                )
 
-            # forward + backward both inside no_sync so gradients only all-reduce
-            # on the accumulation boundary.
-            with sync_ctx:
-                with amp_context:
-                    outputs = policy(batch)  # goes through DDP.__call__
-                    loss = outputs[0] if isinstance(outputs, tuple) else outputs
+                # forward + backward both inside no_sync so gradients only all-reduce
+                # on the accumulation boundary.
+                with sync_ctx:
+                    with amp_context:
+                        outputs = policy(batch)  # goes through DDP.__call__
+                        loss = outputs[0] if isinstance(outputs, tuple) else outputs
 
-                    spec_losses = [m.compute_spec_loss() for m in msp_modules]
-                    bal_losses = [
-                        loss_t
-                        for m in msp_modules
-                        if (loss_t := m.compute_balance_loss()) is not None
-                    ]
-                    z_losses = [
-                        loss_t
-                        for m in msp_modules
-                        if (loss_t := m.compute_z_loss()) is not None
-                    ]
+                        spec_losses = [m.compute_spec_loss() for m in msp_modules]
+                        bal_losses = [
+                            loss_t
+                            for m in msp_modules
+                            if (loss_t := m.compute_balance_loss()) is not None
+                        ]
+                        z_losses = [
+                            loss_t
+                            for m in msp_modules
+                            if (loss_t := m.compute_z_loss()) is not None
+                        ]
 
-                    spec_loss = (
-                        torch.stack(spec_losses).mean()
-                        if spec_losses
-                        else torch.tensor(0.0, device=device)
-                    )
-                    bal_loss = (
-                        torch.stack(bal_losses).mean()
-                        if bal_losses
-                        else torch.tensor(0.0, device=device)
-                    )
-                    z_loss = (
-                        torch.stack(z_losses).mean()
-                        if z_losses
-                        else torch.tensor(0.0, device=device)
-                    )
+                        spec_loss = (
+                            torch.stack(spec_losses).mean()
+                            if spec_losses
+                            else torch.tensor(0.0, device=device)
+                        )
+                        bal_loss = (
+                            torch.stack(bal_losses).mean()
+                            if bal_losses
+                            else torch.tensor(0.0, device=device)
+                        )
+                        z_loss = (
+                            torch.stack(z_losses).mean()
+                            if z_losses
+                            else torch.tensor(0.0, device=device)
+                        )
 
-                    total_loss = (
-                        loss + 1e-2 * spec_loss + 1e-3 * bal_loss + 1e-2 * z_loss
-                    )
-                    # Zero-valued term touching every trainable param so DDP sees a
-                    # gradient for all of them (required with find_unused_parameters=False).
-                    graph_anchor = sum((p.sum() * 0.0) for p in trainable_params)
-                    total_loss = total_loss + graph_anchor
-                    scaled_loss = total_loss / GRAD_ACCUM_STEPS
+                        total_loss = (
+                            loss + 1e-2 * spec_loss + 1e-3 * bal_loss + 1e-2 * z_loss
+                        )
+                        # Zero-valued term touching every trainable param so DDP sees a
+                        # gradient for all of them (required with find_unused_parameters=False).
+                        graph_anchor = sum((p.sum() * 0.0) for p in trainable_params)
+                        total_loss = total_loss + graph_anchor
+                        scaled_loss = total_loss / GRAD_ACCUM_STEPS
 
-                scaled_loss.backward()
+                    scaled_loss.backward()
 
-            loss_value = loss.detach().float().item()
-            spec_val = spec_loss.detach().float().item()
-            bal_val = bal_loss.detach().float().item()
-            z_val = z_loss.detach().float().item()
-            scaled_val = scaled_loss.detach().float().item()
+                loss_value = loss.detach().float().item()
+                spec_val = spec_loss.detach().float().item()
+                bal_val = bal_loss.detach().float().item()
+                z_val = z_loss.detach().float().item()
+                scaled_val = scaled_loss.detach().float().item()
 
-            running_loss += loss_value
-            accum_task_loss += loss_value / GRAD_ACCUM_STEPS
-            accum_spec_loss += spec_val / GRAD_ACCUM_STEPS
-            accum_bal_loss += bal_val / GRAD_ACCUM_STEPS
-            accum_z_loss += z_val / GRAD_ACCUM_STEPS
-
-            if is_main_process(rank):
-                training_stats.flow_matching_losses.append(loss_value)
-                training_stats.scaled_losses.append(scaled_val)
-
-            micro_step += 1
-            if is_accum_boundary:
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    trainable_params, max_norm=1.0
-                ).item()
-                current_lr = scheduler.get_last_lr()[0]
+                running_loss += loss_value
+                accum_task_loss += loss_value / GRAD_ACCUM_STEPS
+                accum_spec_loss += spec_val / GRAD_ACCUM_STEPS
+                accum_bal_loss += bal_val / GRAD_ACCUM_STEPS
+                accum_z_loss += z_val / GRAD_ACCUM_STEPS
 
                 if is_main_process(rank):
-                    training_stats.grad_norms.append(grad_norm)
-                    training_stats.learning_rates.append(current_lr)
-                    training_stats.task_losses.append(accum_task_loss)
-                    training_stats.spec_losses.append(accum_spec_loss)
-                    training_stats.bal_losses.append(accum_bal_loss)
-                    training_stats.z_losses.append(accum_z_loss)
+                    training_stats.flow_matching_losses.append(loss_value)
+                    training_stats.scaled_losses.append(scaled_val)
 
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad()
+                micro_step += 1
+                if is_accum_boundary:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
+                        trainable_params, max_norm=1.0
+                    ).item()
+                    current_lr = scheduler.get_last_lr()[0]
 
-                opt_step += 1
-
-                if opt_step % LOG_EVERY_STEPS == 0:
-                    if device.type == "cuda":
-                        peak_vram_gb = torch.cuda.max_memory_allocated(device) / (
-                            1024**3
-                        )
-                        torch.cuda.reset_peak_memory_stats(device)
-                    else:
-                        peak_vram_gb = 0.0
-
-                    avg_loss = running_loss / (LOG_EVERY_STEPS * GRAD_ACCUM_STEPS)
-                    training_stats.peak_vram_gb = peak_vram_gb
-                    training_stats.avg_loss = avg_loss
-
-                    rank_print(
-                        f"Step {opt_step}/{MAX_STEPS} | "
-                        f"Flow-Matching Loss: {avg_loss:.4f} | "
-                        f"Running Loss: {running_loss:.4f} | "
-                        f"spec={accum_spec_loss:.4f} bal={accum_bal_loss:.4f} z={accum_z_loss:.4f} | "
-                        f"LR: {current_lr:.2e} | "
-                        f"Grad Norm: {grad_norm:.4f} | "
-                        f"Peak VRAM: {peak_vram_gb:.2f} GB",
-                        rank,
-                    )
-                    running_loss = 0.0
-
-                if opt_step % ACTION_METRIC_LOSS_INTERVAL == 0:
                     if is_main_process(rank):
-                        action_mse, action_mae = compute_action_metrics(
-                            raw_policy, batch, device
-                        )
-                        training_stats.action_mae_losses.append(action_mae)
-                        training_stats.action_mse_losses.append(action_mse)
-                        training_stats.action_metric_count += 1
-                        print(
-                            f"Action MSE: {action_mse:.6f} | Action MAE: {action_mae:.6f}",
-                            flush=True,
-                        )
-                    ddp_barrier(is_distributed)
+                        training_stats.grad_norms.append(grad_norm)
+                        training_stats.learning_rates.append(current_lr)
+                        training_stats.task_losses.append(accum_task_loss)
+                        training_stats.spec_losses.append(accum_spec_loss)
+                        training_stats.bal_losses.append(accum_bal_loss)
+                        training_stats.z_losses.append(accum_z_loss)
 
-                if opt_step % VALIDATION_LOSS_INTERVAL == 0:
+                    optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad()
+
+                    opt_step += 1
                     if is_main_process(rank):
-                        val_average_loss = validate_smolvla(
-                            raw_policy,
-                            validation_dataloader,
-                            validation_preprocess,
-                            device,
-                            max_batches=MAX_VAL_BATCHES,
+                        pbar.n = opt_step
+                        pbar.set_postfix(
+                            loss=f"{accum_task_loss:.4f}",
+                            lr=f"{current_lr:.1e}",
                         )
-                        training_stats.avg_val_losses.append(val_average_loss)
-                        print(
-                            f"Validation Loss @ step {opt_step}: {val_average_loss:.6f}",
-                            flush=True,
-                        )
-                    ddp_barrier(is_distributed)
+                        pbar.refresh()
 
-                accum_task_loss = 0.0
-                accum_spec_loss = 0.0
-                accum_bal_loss = 0.0
-                accum_z_loss = 0.0
+                    if opt_step % LOG_EVERY_STEPS == 0:
+                        if device.type == "cuda":
+                            peak_vram_gb = torch.cuda.max_memory_allocated(device) / (
+                                1024**3
+                            )
+                            torch.cuda.reset_peak_memory_stats(device)
+                        else:
+                            peak_vram_gb = 0.0
 
-                # All ranks agree on stopping (collective, every optimizer step).
-                stop_synced = sync_stop_flag(device, is_distributed)
+                        avg_loss = running_loss / (LOG_EVERY_STEPS * GRAD_ACCUM_STEPS)
+                        training_stats.peak_vram_gb = peak_vram_gb
+                        training_stats.avg_loss = avg_loss
 
-                if opt_step % SAVE_EVERY_STEPS == 0 or stop_synced:
-                    save_lora_sp_checkpoint(
-                        raw_policy,
-                        train_preprocess,
-                        _train_postprocess,
-                        OUTPUT_DIR / f"step_{opt_step}",
-                        optimizer=optimizer,
-                        scheduler=scheduler,
-                        opt_step=opt_step,
-                        rank=rank,
-                        is_distributed=is_distributed,
-                    )
-                    if stop_synced:
                         rank_print(
-                            "Cleanly exited after emergency checkpoint.", rank
+                            f"Step {opt_step}/{MAX_STEPS} | "
+                            f"Flow-Matching Loss: {avg_loss:.4f} | "
+                            f"Running Loss: {running_loss:.4f} | "
+                            f"spec={accum_spec_loss:.4f} bal={accum_bal_loss:.4f} z={accum_z_loss:.4f} | "
+                            f"LR: {current_lr:.2e} | "
+                            f"Grad Norm: {grad_norm:.4f} | "
+                            f"Peak VRAM: {peak_vram_gb:.2f} GB",
+                            rank,
                         )
-                        training_stats.total_steps = opt_step
-                        return training_stats
+                        running_loss = 0.0
+
+                    if opt_step % ACTION_METRIC_LOSS_INTERVAL == 0:
+                        if is_main_process(rank):
+                            action_mse, action_mae = compute_action_metrics(
+                                raw_policy, batch, device
+                            )
+                            training_stats.action_mae_losses.append(action_mae)
+                            training_stats.action_mse_losses.append(action_mse)
+                            training_stats.action_metric_count += 1
+                            print(
+                                f"Action MSE: {action_mse:.6f} | Action MAE: {action_mae:.6f}",
+                                flush=True,
+                            )
+                        ddp_barrier(is_distributed)
+
+                    if opt_step % VALIDATION_LOSS_INTERVAL == 0:
+                        if is_main_process(rank):
+                            val_average_loss = validate_smolvla(
+                                raw_policy,
+                                validation_dataloader,
+                                validation_preprocess,
+                                device,
+                                max_batches=MAX_VAL_BATCHES,
+                                rank=rank,
+                            )
+                            training_stats.avg_val_losses.append(val_average_loss)
+                            print(
+                                f"Validation Loss @ step {opt_step}: {val_average_loss:.6f}",
+                                flush=True,
+                            )
+                        ddp_barrier(is_distributed)
+
+                    accum_task_loss = 0.0
+                    accum_spec_loss = 0.0
+                    accum_bal_loss = 0.0
+                    accum_z_loss = 0.0
+
+                    # All ranks agree on stopping (collective, every optimizer step).
+                    stop_synced = sync_stop_flag(device, is_distributed)
+
+                    if opt_step % SAVE_EVERY_STEPS == 0 or stop_synced:
+                        save_lora_sp_checkpoint(
+                            raw_policy,
+                            train_preprocess,
+                            _train_postprocess,
+                            OUTPUT_DIR / f"step_{opt_step}",
+                            optimizer=optimizer,
+                            scheduler=scheduler,
+                            opt_step=opt_step,
+                            rank=rank,
+                            is_distributed=is_distributed,
+                        )
+                        if stop_synced:
+                            rank_print(
+                                "Cleanly exited after emergency checkpoint.", rank
+                            )
+                            training_stats.total_steps = opt_step
+                            return training_stats
+    finally:
+        pbar.close()
 
     save_lora_sp_checkpoint(
         raw_policy,
