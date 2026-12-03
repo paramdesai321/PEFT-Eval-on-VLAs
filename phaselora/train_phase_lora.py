@@ -787,7 +787,8 @@ def validate_smolvla(
     validation_dataset_preprocessor,
     device_str: str,
     device: str,
-    workers: int = 0,
+    workers: int = 0,   
+    expected_steps=expected_steps,
 ) -> float:
     print("Validating Model", flush=True)
     DEVICE = torch.device(device=device_str)
@@ -800,6 +801,22 @@ def validate_smolvla(
     with torch.inference_mode():
         for raw_batch in validation_dataloader:
             batch = validation_dataset_preprocessor(raw_batch)
+
+            # Separate historical actions from future action targets
+            router_action_history = batch["action"][:, :expected_steps, :]
+            batch["action"] = batch["action"][:, expected_steps:, :]
+
+            # Handle padding
+            if "action_is_pad" in batch:
+                hist_pad = batch["action_is_pad"][:, :expected_steps]
+
+                router_action_history = router_action_history.masked_fill(
+                    hist_pad.unsqueeze(-1), 0.0
+                )
+
+                batch["action_is_pad"] = batch["action_is_pad"][:, expected_steps:]
+
+            batch["router_action_history"] = router_action_history
             amp_context = ( 
                 torch.amp.autocast(
                     device_type=device_str,
@@ -847,7 +864,7 @@ def test_smolvla(policy: SmolVLAPolicy, episodes, num_workers, device_str):
     test_preprocessor, _postprocess = make_pre_post_processors(
         policy.config,
         MODEL_ID,
-        dataset_stats=test_dataset.meta.stats,
+        dataset_stats=test_dataset.train_stats,
         preprocessor_overrides={"device_processor": {"device": device_str}},
     )
 
@@ -869,6 +886,21 @@ def test_smolvla(policy: SmolVLAPolicy, episodes, num_workers, device_str):
     with torch.inference_mode():
         for batch_index, raw_batch in enumerate(test_dataloader):
             batch = test_preprocessor(raw_batch)
+            # Separate historical actions from future action targets
+            router_action_history = batch["action"][:, :expected_steps, :]
+            batch["action"] = batch["action"][:, expected_steps:, :]
+
+            # Handle padding
+            if "action_is_pad" in batch:
+                hist_pad = batch["action_is_pad"][:, :expected_steps]
+
+                router_action_history = router_action_history.masked_fill(
+                    hist_pad.unsqueeze(-1), 0.0
+                )
+
+                batch["action_is_pad"] = batch["action_is_pad"][:, expected_steps:]
+
+            batch["router_action_history"] = router_action_history
 
             # Mixed precision for CUDA, null context for macos
             amp_context = (
