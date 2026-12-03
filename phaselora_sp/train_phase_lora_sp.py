@@ -14,12 +14,7 @@ import torch.nn.functional as F
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
-from .lora_sp_module import (
-    apply_lora_sp,
-    LoraMSPConfig,
-    TARGET_KEYWORDS,
-    TARGET_PREFIXES,
-)
+from .lora_sp_module import apply_lora_sp, LoraMSPConfig, LoraMSPLinear
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
 
@@ -1681,9 +1676,33 @@ def evaluation_run(rank: int = 16):
     )
 
     apply_phase_lora(policy=smolvla, cfg=phase_lora_cfg)
+
+    EXCLUDE_ACTION_EXPERT_PREFIXES = (
+        "model.vlm_with_expert.lm_expert",
+        "model.phase_router",
+    )
+    TARGET_KEYWORDS = (
+        ".q_proj",
+        ".k_proj",
+        ".v_proj",
+        ".o_proj",
+        ".gate_proj",
+        ".up_proj",
+        ".down_proj",
+        ".out_proj",
+    )
+    TRAINABLE_HEAD_PREFIXES = (
+        "model.state_proj",
+        "model.action_in_proj",
+        "model.action_out_proj",
+        "model.action_time_mlp_in",
+        "model.action_time_mlp_out",
+    )
+
     apply_lora_sp(
         model=smolvla,
-        target_prefixes=TARGET_PREFIXES,
+        excluded_prefixes=EXCLUDE_ACTION_EXPERT_PREFIXES,
+        target_prefixes=TRAINABLE_HEAD_PREFIXES,
         target_keywords=TARGET_KEYWORDS,
         msp_cfg=msp_cfg,
     )

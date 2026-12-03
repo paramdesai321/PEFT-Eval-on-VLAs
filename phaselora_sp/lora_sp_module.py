@@ -52,43 +52,38 @@ spec.loader.exec_module(lora_msp_mod)
 LoraMSPConfig = lora_msp_mod.LoraMSPConfig
 LoraMSPLinear = lora_msp_mod.LoraMSPLinear
 
-TARGET_PREFIXES = ()
-TARGET_KEYWORDS = (
-    ".q_proj",
-    ".k_proj",
-    ".v_proj",
-    ".o_proj",
-    ".gate_proj",
-    ".up_proj",
-    ".down_proj",
-    ".out_proj",
-)
 
-TRAINABLE_HEAD_PREFIXES = (
-    "model.state_proj",
-    "model.action_in_proj",
-    "model.action_out_proj",
-    "model.action_time_mlp_in",
-    "model.action_time_mlp_out",
-)
+def _matches(name: str, prefixes: tuple[str, ...]) -> bool:
+    # only match if exact or prefix
+    return any(name == p or name.startswith(f"{p}.") for p in prefixes if p)
 
 
 def apply_lora_sp(
     model: nn.Module,
-    target_prefixes: tuple[str, ...],
-    target_keywords: tuple[str, ...],
     msp_cfg: LoraMSPConfig,
-):
+    target_keywords: tuple[str, ...],
+    target_prefixes: tuple[str, ...],
+    excluded_prefixes: tuple[str, ...],
+) -> int:
+    replaced = 0
     for name, module in list(model.named_modules()):
-        if isinstance(module, nn.Linear):
-            in_scope = not target_prefixes or name.startswith(target_prefixes)
-            matches_layer = any(name.endswith(kw) for kw in target_keywords)
-            if in_scope and matches_layer:
-                parent_name, attr_name = (
-                    name.rsplit(".", 1) if "." in name else ("", name)
-                )
-                print(parent_name, attr_name)
-                parent = model.get_submodule(parent_name) if parent_name else model
-                wrapped = LoraMSPLinear(module, msp_cfg)
-                wrapped.update_router_weight_ema_flag = False
-                setattr(parent, attr_name, wrapped)
+        # only wrap attention
+        if not isinstance(module, nn.Linear) or _matches(name, excluded_prefixes):
+            continue
+        # only match prefix
+        if not (name.endswith(target_keywords) or _matches(name, target_prefixes)):
+            continue
+
+        # only wrap no grad
+        module.requires_grad_(False)
+        parent_name, _, attr_name = name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+
+        wrapped = LoraMSPLinear(module, msp_cfg).to(module.weight.device)
+        wrapped.update_router_weight_ema_flag = True
+        setattr(parent, attr_name, wrapped)
+        replaced += 1
+
+    # make sure we even replaceing
+    assert replaced > 0, "LoRA-SP wrapped 0 layers"
+    return replaced
