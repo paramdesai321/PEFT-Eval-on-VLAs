@@ -18,6 +18,7 @@ from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 from torch import nn
 from torch.utils.data import DataLoader
 
+
 lora_sp_root = Path("/home/jet/UCDavis/ECS_271/LoRA-SP")
 # lora_sp_root = Path("lora-sp")
 if str(lora_sp_root) not in sys.path:
@@ -49,7 +50,7 @@ STATS_DIR = Path("./outputs/training")
 
 BATCH_SIZE = 16
 GRAD_ACCUM_STEPS = 4
-MAX_STEPS = 20
+MAX_STEPS = 20000
 LEARNING_RATE = 1e-4
 WARMUP_STEPS = 500
 SPLIT_SEED = 43
