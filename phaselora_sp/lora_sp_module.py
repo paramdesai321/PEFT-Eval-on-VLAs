@@ -87,6 +87,7 @@ def apply_lora_sp(
                 parent_name, attr_name = (
                     name.rsplit(".", 1) if "." in name else ("", name)
                 )
+                print(parent_name, attr_name)
                 parent = model.get_submodule(parent_name) if parent_name else model
                 wrapped = LoraMSPLinear(module, msp_cfg)
                 wrapped.update_router_weight_ema_flag = False
