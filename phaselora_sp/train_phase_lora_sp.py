@@ -3,7 +3,6 @@ import json
 import os
 import signal
 import types
-
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -11,12 +10,13 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
+from lerobot.policies.factory import make_pre_post_processors
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
-from .lora_sp_module import apply_lora_sp, LoraMSPConfig, LoraMSPLinear
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
+
+from .lora_sp_module import LoraMSPConfig, LoraMSPLinear, apply_lora_sp
 
 DEVICE = torch.device(
     "cuda"
@@ -41,6 +41,7 @@ LOG_EVERY_STEPS = 20
 NUM_WORKERS = 2  # safe default for local and HPC runs
 VAL_BATCH_SIZE = 16
 RANK = 16
+GRAD_ACCUMULATED_STEPS = 2
 
 _STOP_REQUESTED = False
 
@@ -1290,6 +1291,23 @@ def load_phase_lora_checkpoint(
     return cfg
 
 
+def make_processors(policy, train_stats, device_str):
+    # Explicitly override saved normalization buffers for pretrained pipelines.
+    return make_pre_post_processors(
+        policy.config,
+        MODEL_ID,
+        dataset_stats=train_stats,
+        preprocessor_overrides={
+            "device_processor": {"device": device_str},
+            "normalizer_processor": {"stats": train_stats},
+        },
+        postprocessor_overrides={
+            "device_processor": {"device": device_str},
+            "unnormalizer_processor": {"stats": train_stats},
+        },
+    )
+
+
 def train_smolvla(
     policy: SmolVLAPolicy,
     phase_lora_cfg: PhaseLoRAConfig,
@@ -1358,6 +1376,15 @@ def train_smolvla(
     # Optimizer
     trainable_params = [p for p in policy.parameters() if p.requires_grad]
 
+    # phase_lora_modules = [m for m in policy.modules() if isinstance(m, PhaseLora)]
+    msp_modules = [m for m in policy.modules() if isinstance(m, LoraMSPLinear)]
+    amp_context = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if DEVICE.type == "cuda"
+        else nullcontext()
+    )
+
+    # pass in params of lora-sp non action expert
     optimizer = torch.optim.AdamW(
         trainable_params,
         lr=LEARNING_RATE,
@@ -1367,6 +1394,13 @@ def train_smolvla(
     # Training loop
     policy.train()
     opt_step = 0
+    micro_step = 0
+    # epoch = 0
+    running_loss = 0.0
+    accum_task_loss = 0.0
+    accum_spec_loss = 0.0
+    accum_bal_loss = 0.0
+    accum_z_loss = 0.0
     best_val_loss = float("inf")
     if not len(train_dataloader):
         raise RuntimeError("Empty training loader")
@@ -1415,9 +1449,54 @@ def train_smolvla(
             # Forward and backward
             optimizer.zero_grad()
 
-            loss, loss_dict = policy.forward(batch)
+            flow_matching_loss, loss_dict = policy.forward(batch)
+            is_accum_boundary = (micro_step + 1) % GRAD_ACCUMULATED_STEPS == 0
 
-            loss.backward()
+            # WE NEED TO PENALIZE THESE SOMEHOW
+            spec_losses = [m.compute_spec_loss() for m in msp_modules]
+            bal_losses = [
+                loss_t
+                for m in msp_modules
+                if (loss_t := m.compute_balance_loss()) is not None
+            ]
+            z_losses = [
+                loss_t
+                for m in msp_modules
+                if (loss_t := m.compute_z_loss()) is not None
+            ]
+
+            spec_loss = (
+                torch.stack(spec_losses).mean()
+                if spec_losses
+                else torch.tensor(0.0, device=DEVICE)
+            )
+            bal_loss = (
+                torch.stack(bal_losses).mean()
+                if bal_losses
+                else torch.tensor(0.0, device=DEVICE)
+            )
+            z_loss = (
+                torch.stack(z_losses).mean()
+                if z_losses
+                else torch.tensor(0.0, device=DEVICE)
+            )
+            router_loss = loss_dict.get("router_loss", 0.0)
+
+            # TODO: BETTER WAY TO DO THIS PLS :(
+            total_loss = (
+                flow_matching_loss
+                + 1e-2 * spec_loss
+                + 1e-3 * bal_loss
+                + 1e-2 * z_loss
+                + 1e-1 * router_loss
+            )
+            # total_loss = flow_matching_loss + 1e-1 * (lora_sp_loss)
+
+            graph_anchor = sum((p.sum() * 0.0) for p in trainable_params)
+            total_loss = total_loss + graph_anchor
+            scaled_loss = total_loss / GRAD_ACCUMULATED_STEPS
+
+            scaled_loss.backward()
 
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 trainable_params, max_norm=1.0, error_if_nonfinite=True
@@ -1434,15 +1513,36 @@ def train_smolvla(
             opt_step += 1
 
             # TODO: Training statistics
-            router_loss = loss_dict.get("router_loss", 0.0)
+
             flow_matching_loss = loss_dict["flow_matching_loss"]
+
+            training_stats.scaled_losses.append(scaled_val)
+
+            loss_value = flow_matching_loss.detach().float().item()
+            spec_val = spec_loss.detach().float().item()
+            bal_val = bal_loss.detach().float().item()
+            z_val = z_loss.detach().float().item()
+            scaled_val = scaled_loss.detach().float().item()
+
+            running_loss += loss_value
+            accum_task_loss += loss_value / GRAD_ACCUMULATED_STEPS
+            accum_spec_loss += spec_val / GRAD_ACCUMULATED_STEPS
+            accum_bal_loss += bal_val / GRAD_ACCUMULATED_STEPS
+            accum_z_loss += z_val / GRAD_ACCUMULATED_STEPS
 
             training_stats.flow_matching_losses.append(flow_matching_loss)
             training_stats.router_losses.append(router_loss)
-            training_stats.total_losses.append(loss.item())
+            training_stats.total_losses.append(flow_matching_loss.item())
 
             training_stats.route_p_means.append(loss_dict.get("route_p_mean", 0.0))
             training_stats.route_e_means.append(loss_dict.get("route_e_mean", 0.0))
+            training_stats.flow_matching_losses.append(loss_value)
+            training_stats.grad_norms.append(grad_norm)
+            # training_stats.learning_rates.append(current_lr)
+            training_stats.task_losses.append(accum_task_loss)
+            training_stats.spec_losses.append(accum_spec_loss)
+            training_stats.bal_losses.append(accum_bal_loss)
+            training_stats.z_losses.append(accum_z_loss)
             if opt_step % LOG_EVERY_STEPS == 0:
                 print(
                     f"Step {opt_step}/{MAX_STEPS}: FM={flow_matching_loss:.4f}, router={router_loss:.4f}",
@@ -1465,6 +1565,11 @@ def train_smolvla(
                 if val_loss < best_val_loss:
                     best_val_loss = val_loss
                     save_phase_lora_checkpoint(policy, phase_lora_cfg, BEST_CKPT_PATH)
+
+            accum_task_loss = 0.0
+            accum_spec_loss = 0.0
+            accum_bal_loss = 0.0
+            accum_z_loss = 0.0
 
             # SIGTERM/SIGWARN before SIGKILL (interactive sessions)
             if _STOP_REQUESTED:
@@ -1705,6 +1810,44 @@ def evaluation_run(rank: int = 16):
         target_prefixes=TRAINABLE_HEAD_PREFIXES,
         target_keywords=TARGET_KEYWORDS,
         msp_cfg=msp_cfg,
+    )
+
+    # Training normalization statistics
+    train_dataset = LeRobotDataset(
+        DATASET_ID,
+        episodes=train_episodes,
+    )
+
+    expected_steps = phase_lora_cfg.history_steps * phase_lora_cfg.chunk_prefix_steps
+    train_stats = training_normalization_stats(train_dataset, train_episodes)
+
+    # Train and validate
+    training_statistics: Evaluation_Statistics = train_smolvla(
+        policy=smolvla,
+        phase_lora_cfg=phase_lora_cfg,
+        train_episodes=train_episodes,
+        val_episodes=validation_episodes,
+        num_workers=workers,
+        device_str=device_str,
+        train_stats=train_stats,
+    )
+    test_statistics = None
+
+    if not _STOP_REQUESTED:
+        # Test trained policy
+        test_statistics: Evaluation_Statistics = test_smolvla(
+            policy=smolvla,
+            episodes=test_episodes,
+            num_workers=workers,
+            device_str=device_str,
+            train_stats=train_stats,
+            expected_steps=expected_steps,
+        )
+
+    # Save evaluation statistics
+    dump_stats(
+        train_stats=training_statistics,
+        test_stats=test_statistics,
     )
 
 
