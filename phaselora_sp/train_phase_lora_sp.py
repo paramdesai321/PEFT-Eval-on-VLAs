@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import types
+
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -10,35 +11,17 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
-from lerobot.policies.factory import make_pre_post_processors
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+from .lora_sp_module import (
+    apply_lora_sp,
+    LoraMSPConfig,
+    TARGET_KEYWORDS,
+    TARGET_PREFIXES,
+)
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
-import datetime
-import importlib.util
-import json
-import math
-import os
-import shutil
-import signal
-import sys
-import types
-from contextlib import nullcontext
-from dataclasses import dataclass, field
-from pathlib import Path
-
-import numpy as np
-import torch
-import torch.distributed as dist
-from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.policies.factory import make_pre_post_processors
-from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
-from torch import nn
-from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader
-from torch.utils.data.distributed import DistributedSampler
-from tqdm import tqdm
 
 DEVICE = torch.device(
     "cuda"
@@ -61,6 +44,8 @@ VAL_EVERY_STEPS = 250
 SAVE_EVERY_STEPS = 250
 LOG_EVERY_STEPS = 20
 NUM_WORKERS = 2  # safe default for local and HPC runs
+VAL_BATCH_SIZE = 16
+RANK = 16
 
 _STOP_REQUESTED = False
 
@@ -95,148 +80,70 @@ Directory: PhaseLoRA/src/openpi/models_pytorch/gemma_pytorch.py
 """
 
 
-"""
-Import LoraSP
-"""
-
-lora_sp_root = Path("/home/jet/UCDavis/ECS_271/LoRA-SP")
-if str(lora_sp_root) not in sys.path:
-    sys.path.insert(0, str(lora_sp_root))
-
-if "common" not in sys.modules:
-    common_pkg = types.ModuleType("common")
-    common_pkg.__path__ = [str(lora_sp_root / "common")]
-    sys.modules["common"] = common_pkg
-
-if "common.policies" not in sys.modules:
-    policies_pkg = types.ModuleType("common.policies")
-    policies_pkg.__path__ = [str(lora_sp_root / "common" / "policies")]
-    sys.modules["common.policies"] = policies_pkg
-
-lora_msp_path = lora_sp_root / "common" / "policies" / "lora_msp.py"
-spec = importlib.util.spec_from_file_location("common.policies.lora_msp", lora_msp_path)
-lora_msp_mod = importlib.util.module_from_spec(spec)
-sys.modules["common.policies.lora_msp"] = lora_msp_mod
-spec.loader.exec_module(lora_msp_mod)
-
-LoraMSPConfig = lora_msp_mod.LoraMSPConfig
-LoraMSPLinear = lora_msp_mod.LoraMSPLinear
-
-"""
-We are done importing, will I use modules, maybe
-"""
-
-
-""""
-LORA SP, lots of lines
-"""
-
-
+# Lora SP Configuration
 LORA_SP_R = 16
 LORA_SP_ALPHA = 32
 LORA_SP_NUM_EXPERTS = 16
 LORA_SP_TARGET_THRESHOLD = 0.9
 
-TARGET_PREFIXES = ()
-TARGET_KEYWORDS = (
-    ".q_proj",
-    ".k_proj",
-    ".v_proj",
-    ".o_proj",
-    ".gate_proj",
-    ".up_proj",
-    ".down_proj",
-    ".out_proj",
-)
 
-TRAINABLE_HEAD_PREFIXES = (
-    "model.state_proj",
-    "model.action_in_proj",
-    "model.action_out_proj",
-    "model.action_time_mlp_in",
-    "model.action_time_mlp_out",
-)
+""" JET Lora SP Reference Code """
 
 
-def is_main_process(rank: int) -> bool:
-    return rank == 0
+"""
+lets save this for later
+TODO:
+"""
+# def save_lora_sp_checkpoint(
+#     raw_policy: SmolVLAPolicy,
+#     preprocess,
+#     postprocess,
+#     save_dir: Path,
+#     optimizer: torch.optim.Optimizer | None = None,
+#     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+#     opt_step: int = 0,
+#     rank: int = 0,
+#     is_distributed: bool = False,
+# ):
+#     if is_main_process(rank):
+#         tmp_dir = save_dir.parent / f".{save_dir.name}.tmp"
+#         if tmp_dir.exists():
+#             shutil.rmtree(tmp_dir)
+#         tmp_dir.mkdir(parents=True, exist_ok=True)
 
+#         trainable_names = {
+#             name for name, param in raw_policy.named_parameters() if param.requires_grad
+#         }
+#         trainable_state = {
+#             k: v.detach().cpu()
+#             for k, v in raw_policy.state_dict().items()
+#             if k in trainable_names
+#         }
+#         torch.save(trainable_state, tmp_dir / "trainable_state.pt")
 
-def rank_print(msg: str, rank: int = 0):
-    if rank == 0:
-        print(msg, flush=True)
+#         raw_policy.config.save_pretrained(tmp_dir)
+#         preprocess.save_pretrained(tmp_dir)
+#         postprocess.save_pretrained(tmp_dir)
 
+#         if optimizer is not None and scheduler is not None:
+#             training_state = {
+#                 "opt_step": opt_step,
+#                 "optimizer": optimizer.state_dict(),
+#                 "scheduler": scheduler.state_dict(),
+#                 "cpu_rng_state": torch.get_rng_state(),
+#                 "cuda_rng_state": (
+#                     torch.cuda.get_rng_state() if torch.cuda.is_available() else None
+#                 ),
+#             }
+#             torch.save(training_state, tmp_dir / "training_state.pt")
 
-def save_lora_sp_checkpoint(
-    raw_policy: SmolVLAPolicy,
-    preprocess,
-    postprocess,
-    save_dir: Path,
-    optimizer: torch.optim.Optimizer | None = None,
-    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
-    opt_step: int = 0,
-    rank: int = 0,
-    is_distributed: bool = False,
-):
-    if is_main_process(rank):
-        tmp_dir = save_dir.parent / f".{save_dir.name}.tmp"
-        if tmp_dir.exists():
-            shutil.rmtree(tmp_dir)
-        tmp_dir.mkdir(parents=True, exist_ok=True)
+#         if save_dir.exists():
+#             shutil.rmtree(save_dir)
+#         tmp_dir.rename(save_dir)
+#         print(f"Saved LoRA-SP checkpoint to {save_dir} (step {opt_step})", flush=True)
 
-        trainable_names = {
-            name for name, param in raw_policy.named_parameters() if param.requires_grad
-        }
-        trainable_state = {
-            k: v.detach().cpu()
-            for k, v in raw_policy.state_dict().items()
-            if k in trainable_names
-        }
-        torch.save(trainable_state, tmp_dir / "trainable_state.pt")
-
-        raw_policy.config.save_pretrained(tmp_dir)
-        preprocess.save_pretrained(tmp_dir)
-        postprocess.save_pretrained(tmp_dir)
-
-        if optimizer is not None and scheduler is not None:
-            training_state = {
-                "opt_step": opt_step,
-                "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(),
-                "cpu_rng_state": torch.get_rng_state(),
-                "cuda_rng_state": (
-                    torch.cuda.get_rng_state() if torch.cuda.is_available() else None
-                ),
-            }
-            torch.save(training_state, tmp_dir / "training_state.pt")
-
-        if save_dir.exists():
-            shutil.rmtree(save_dir)
-        tmp_dir.rename(save_dir)
-        print(f"Saved LoRA-SP checkpoint to {save_dir} (step {opt_step})", flush=True)
-
-    # only got 1
-    # ddp_barrier(is_distributed)
-
-
-def apply_lora_sp(
-    model: nn.Module,
-    target_prefixes: tuple[str, ...],
-    target_keywords: tuple[str, ...],
-    msp_cfg: LoraMSPConfig,
-):
-    for name, module in list(model.named_modules()):
-        if isinstance(module, nn.Linear):
-            in_scope = not target_prefixes or name.startswith(target_prefixes)
-            matches_layer = any(name.endswith(kw) for kw in target_keywords)
-            if in_scope and matches_layer:
-                parent_name, attr_name = (
-                    name.rsplit(".", 1) if "." in name else ("", name)
-                )
-                parent = model.get_submodule(parent_name) if parent_name else model
-                wrapped = LoraMSPLinear(module, msp_cfg)
-                wrapped.update_router_weight_ema_flag = False
-                setattr(parent, attr_name, wrapped)
+#     # only got 1
+#     # ddp_barrier(is_distributed)
 
 
 """
@@ -264,27 +171,6 @@ def register_signal_handlers():
 
 def build_delta_timestamps(policy_cfg, fps, expected_steps):
     return {"action": [i / fps for i in range(-expected_steps, policy_cfg.chunk_size)]}
-
-
-def training_normalization_stats(dataset, episodes):
-    return dataset.meta.stats
-
-
-def make_processors(policy, train_stats, device_str):
-    # Explicitly override saved normalization buffers for pretrained pipelines.
-    return make_pre_post_processors(
-        policy.config,
-        MODEL_ID,
-        dataset_stats=train_stats,
-        preprocessor_overrides={
-            "device_processor": {"device": device_str},
-            "normalizer_processor": {"stats": train_stats},
-        },
-        postprocessor_overrides={
-            "device_processor": {"device": device_str},
-            "unnormalizer_processor": {"stats": train_stats},
-        },
-    )
 
 
 class PhaseLoRARouting:
@@ -1611,9 +1497,13 @@ def train_smolvla(
     return training_stats
 
 
+def training_normalization_stats(dataset, episodes):
+    return dataset.meta.stats
+
+
 def old_evaluation_run(rank: int = 16):
 
-    cpu_count = os.cpu_count() or 1
+    cpu_count = os.cpu_count()
     workers = min(NUM_WORKERS, cpu_count)
     Path("outputs/training").mkdir(parents=True, exist_ok=True)
     device_str = (
@@ -1719,8 +1609,84 @@ def old_evaluation_run(rank: int = 16):
     )
 
 
-def evaluation_run():
-    pass
+def evaluation_run(rank: int = 16):
+    cpu_count = os.cpu_count()
+    workers = min(NUM_WORKERS, cpu_count)
+    Path("outputs/training").mkdir(parents=True, exist_ok=True)
+    device_str = (
+        optimize_cuda_configuration()
+        if torch.cuda.is_available()
+        else "mps"
+        if torch.backends.mps.is_available()
+        else "cpu"
+    )
+
+    # Load dataset metadata
+    meta = LeRobotDatasetMetadata(DATASET_ID)
+    all_episodes = np.arange(meta.total_episodes)
+
+    # Reproducible episode-level split
+    rng = np.random.default_rng(SPLIT_SEED)
+    shuffled_episodes = rng.permutation(all_episodes)
+
+    n = len(shuffled_episodes)
+
+    train_end = int(0.80 * n)
+    val_end = int(0.90 * n)
+
+    train_episodes = shuffled_episodes[:train_end].tolist()
+    validation_episodes = shuffled_episodes[train_end:val_end].tolist()
+    test_episodes = shuffled_episodes[val_end:].tolist()
+
+    if not all((train_episodes, validation_episodes, test_episodes)):
+        raise ValueError("Need nonempty train, validation, and test splits")
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    with open(OUTPUT_DIR / "episode_splits.json", "w") as f:
+        json.dump(
+            {
+                "train": train_episodes,
+                "val": validation_episodes,
+                "test": test_episodes,
+            },
+            f,
+        )
+    print(f"Total episodes: {n}")
+    print(f"Train: {len(train_episodes)}")
+    print(f"Validation: {len(validation_episodes)}")
+    print(f"Test: {len(test_episodes)}")
+
+    # Load pretrained policy
+    smolvla = SmolVLAPolicy.from_pretrained(MODEL_ID).to(device_str)
+
+    # Configure PhaseLoRA
+    action_dim = meta.features["action"]["shape"][0]
+
+    phase_lora_cfg = PhaseLoRAConfig(
+        rank=RANK,
+        alpha=16.0,
+        n_action_steps=5,
+        action_dim=action_dim,
+        gripper_indices=(action_dim - 1,),
+        p_loss_weight=0.2,
+        e_loss_weight=0.2,
+    )
+
+    msp_cfg = LoraMSPConfig(
+        r=LORA_SP_R,
+        alpha=LORA_SP_ALPHA,
+        num_experts=LORA_SP_NUM_EXPERTS,
+        target_threshold=LORA_SP_TARGET_THRESHOLD,
+        target_threshold_init=LORA_SP_TARGET_THRESHOLD,
+        use_spec_loss=True,
+    )
+
+    apply_phase_lora(policy=smolvla, cfg=phase_lora_cfg)
+    apply_lora_sp(
+        model=smolvla,
+        target_prefixes=TARGET_PREFIXES,
+        target_keywords=TARGET_KEYWORDS,
+        msp_cfg=msp_cfg,
+    )
 
 
 def main():

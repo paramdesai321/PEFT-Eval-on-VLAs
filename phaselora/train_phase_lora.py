@@ -29,14 +29,15 @@ DATASET_ID = "lerobot/libero"
 OUTPUT_DIR = Path("outputs/smolvla_phase_lora_libero")
 CKPT_PATH = OUTPUT_DIR / "checkpoint_final.pt"
 BEST_CKPT_PATH = OUTPUT_DIR / "checkpoint_best.pt"
-BATCH_SIZE = 3
+BATCH_SIZE = 4
 MAX_STEPS = 12000
 LEARNING_RATE = 1e-4
 SPLIT_SEED = 43
-VAL_EVERY_STEPS = 250
-SAVE_EVERY_STEPS = 250
+VAL_EVERY_STEPS = 5000
+SAVE_EVERY_STEPS = 500
 LOG_EVERY_STEPS = 20
 NUM_WORKERS = 2  # safe default for local and HPC runs
+VAL_BATCH_SIZE = 16
 
 _STOP_REQUESTED = False
 
@@ -1255,7 +1256,7 @@ def train_smolvla(
     # Training dataloader
     train_dataloader = DataLoader(
         train_dataset,
-        batch_size=BATCH_SIZE,
+        batch_size=VAL_BATCH_SIZE,
         shuffle=True,
         num_workers=num_workers,
         pin_memory=(device_str == "cuda"),
@@ -1271,7 +1272,7 @@ def train_smolvla(
 
     validation_dataloader = DataLoader(
         validation_dataset,
-        batch_size=BATCH_SIZE,
+        batch_size=VAL_BATCH_SIZE,
         shuffle=False,
         num_workers=num_workers,
         pin_memory=(device_str == "cuda"),
@@ -1287,6 +1288,7 @@ def train_smolvla(
         trainable_params,
         lr=LEARNING_RATE,
         weight_decay=1e-2,
+        fused=(DEVICE.type == "cuda"),
     )
     training_stats = Evaluation_Statistics()
     # Training loop
