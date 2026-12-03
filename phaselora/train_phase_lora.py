@@ -751,6 +751,66 @@ def compute_weak_supervision_labels(
     route_label_e = (has_gripper_event | is_fine_motion).to(dtype=torch.float32)
     return route_label_p, route_label_e
 
+def compute_action_metrics(policy, batch):
+    """
+    Compare ground-truth actions with predicted actions.
+
+    This function runs periodically during training to measure
+    how accurately the policy predicts robot actions.
+    """
+    was_training = policy.training
+    try:
+        # Switch to infreence mode and clear queus
+        policy.eval()
+        policy.reset()
+
+        policy.model.phase_router.append_executed_actions(
+            batch["router_action_history"]
+        )
+
+
+        # we dont need gradients
+        with torch.inference_mode():
+            # get actions
+            predicted_actions = policy.predict_action_chunk(batch)
+            target_actions = batch["action"]
+
+            # Align dimensions
+            T = min(predicted_actions.shape[1], target_actions.shape[1])
+            A = min(predicted_actions.shape[2], target_actions.shape[2])
+
+            # keep shared timestamps and dimensions of actions
+            predicted_actions = predicted_actions[:, :T, :A].float()
+            target_actions = target_actions[:, :T, :A].float()
+
+            # MSE
+            squared_error = (predicted_actions - target_actions).square()
+
+            # MAE
+            absolute_error = (predicted_actions - target_actions).abs()
+
+            # Ignore padded timesteps, some seqs shorter than chunk
+            action_is_pad = batch.get("action_is_pad")
+
+            if action_is_pad is not None:
+                mask = (~action_is_pad[:, :T]).unsqueeze(-1)
+                mask = mask.expand_as(squared_error)
+
+                denominator = mask.sum().clamp_min(1)
+
+                mse = (squared_error * mask).sum() / denominator
+                mae = (absolute_error * mask).sum() / denominator
+            else:
+                mse = squared_error.mean()
+                mae = absolute_error.mean()
+
+        return mse.item(), mae.item()
+
+    finally:
+        # continue training
+        policy.reset()
+        policy.train(was.training)
+
 
 
 @dataclass
@@ -840,6 +900,9 @@ def validate_smolvla(
 
     return avg_validation_loss
 
+
+
+
 def test_smolvla(policy: SmolVLAPolicy, episodes, num_workers, device_str):
     test_meta_dataset = LeRobotDataset(DATASET_ID, episodes=episodes)
 
@@ -881,6 +944,7 @@ def test_smolvla(policy: SmolVLAPolicy, episodes, num_workers, device_str):
     # Switch to infreence mode and clear queus
     policy.eval()
     policy.reset()
+   
 
     # we dont need gradients
     with torch.inference_mode():
