@@ -1719,7 +1719,9 @@ def old_evaluation_run(rank: int = 16):
     )
 
 
-def evaluation_run()
+def evaluation_run():
+    pass
+
 
 def main():
     evaluation_run(rank=16)
