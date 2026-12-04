@@ -87,6 +87,13 @@ LORA_SP_ALPHA = 32
 LORA_SP_NUM_EXPERTS = 16
 LORA_SP_TARGET_THRESHOLD = 0.9
 
+LORA_SP_R = 32
+LORA_SP_ALPHA = 64
+LORA_SP_NUM_EXPERTS = 32
+LORA_SP_TARGET_THRESHOLD = 0.9
+LORA_SP_TARGET_THRESHOLD_INIT = 0.9
+USE_SPEC_LOSS = True
+
 TARGET_PREFIXES = ()
 TARGET_KEYWORDS = (
     ".q_proj",
@@ -511,8 +518,8 @@ def construct_smolvla_policy_lora_sp(rank: int = 0) -> SmolVLAPolicy:
         alpha=LORA_SP_ALPHA,
         num_experts=LORA_SP_NUM_EXPERTS,
         target_threshold=LORA_SP_TARGET_THRESHOLD,
-        target_threshold_init=LORA_SP_TARGET_THRESHOLD,
-        use_spec_loss=True,
+        target_threshold_init=LORA_SP_TARGET_THRESHOLD_INIT,
+        use_spec_loss=USE_SPEC_LOSS,
     )
     apply_lora_sp(policy, TARGET_PREFIXES, TARGET_KEYWORDS, msp_cfg)
 
