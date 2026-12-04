@@ -23,6 +23,31 @@ from lerobot.scripts.lerobot_eval import eval_policy_all
 if platform.system() != 'Darwin':
     os.environ.setdefault('MUJOCO_GL', 'egl')
 
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument('--checkpoint', required=True, type=Path)
+p.add_argument('--model-id', default='HuggingFaceVLA/smolvla_libero')
+p.add_argument('--device', default='auto', choices=['auto', 'cuda', 'mps', 'cpu'])
+p.add_argument('--task', default='libero_spatial')
+p.add_argument('--task-ids', default='all')
+p.add_argument('--episodes', type=int, default=10)
+p.add_argument('--start-seed', type=int, default=42)
+p.add_argument('--max-videos', type=int, default=2)
+p.add_argument('--output-dir', type=Path)
+p.add_argument('--control-mode', choices=['relative', 'absolute'], default='relative')
+p.add_argument('--soft-reset', action='store_true')
+
+p.add_argument('--rank', type=int, default=16)
+p.add_argument('--alpha', type=int, default=32)
+p.add_argument('--num-experts', type=int, default=16)
+p.add_argument('--target-threshold', type=float, default=0.9)
+
+p.add_argument(
+    '--adapter-only',
+    action='store_true',
+    help='Kept for CLI compatibility with LoRA-SP checkpoints',
+)
+args = p.parse_args()
+
 BASE_MODEL = 'HuggingFaceVLA/smolvla_libero'
 REQUIRED = (
     'config.json',
@@ -34,10 +59,15 @@ REQUIRED = (
     'training_state.pt',
 )
 
-LORA_SP_R = 16
-LORA_SP_ALPHA = 32
-LORA_SP_NUM_EXPERTS = 16
-LORA_SP_TARGET_THRESHOLD = 0.9
+LORA_SP_R = args.rank
+LORA_SP_ALPHA = args.alpha
+LORA_SP_NUM_EXPERTS = args.num_experts
+LORA_SP_TARGET_THRESHOLD = args.target_threshold
+
+print("LORA_SP_R", LORA_SP_R)
+print("LORA_SP_ALPHA", LORA_SP_ALPHA)
+print("LORA_SP_NUM_EXPERTS", LORA_SP_NUM_EXPERTS)
+print("LORA_SP_TARGET_THRESHOLD", LORA_SP_TARGET_THRESHOLD)
 
 lora_sp_root = Path('/home/jet/UCDavis/ECS_271/LoRA-SP')
 if str(lora_sp_root) not in sys.path:
@@ -281,24 +311,7 @@ def construct_smolvla_policy_lora_sp(
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--checkpoint', required=True, type=Path)
-    p.add_argument('--model-id', default=BASE_MODEL)
-    p.add_argument('--device', default='auto', choices=['auto', 'cuda', 'mps', 'cpu'])
-    p.add_argument('--task', default='libero_spatial')
-    p.add_argument('--task-ids', default='all')
-    p.add_argument('--episodes', type=int, default=10)
-    p.add_argument('--start-seed', type=int, default=42)
-    p.add_argument('--max-videos', type=int, default=2)
-    p.add_argument('--output-dir', type=Path)
-    p.add_argument('--control-mode', choices=['relative', 'absolute'], default='relative')
-    p.add_argument('--soft-reset', action='store_true')
-    p.add_argument(
-        '--adapter-only',
-        action='store_true',
-        help='Kept for CLI compatibility with LoRA-SP checkpoints',
-    )
-    args = p.parse_args()
+    
     if args.episodes < 1 or args.max_videos < 0 or args.start_seed < 0:
         p.error('episodes must be positive; max-videos and start-seed must be nonnegative')
     try:

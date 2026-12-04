@@ -80,18 +80,18 @@ DRY_RUN = "--dry-run" in sys.argv
 NO_RESUME = "--no-resume" in sys.argv
 EPISODES = [0, 1, 2, 3] if DRY_RUN else None
 
-if DRY_RUN:
-    OUTPUT_DIR = Path("./outputs/smolvla_lora_sp_dry_run")
-    BATCH_SIZE = 4
-    GRAD_ACCUM_STEPS = 2
-    MAX_STEPS = 20
-    WARMUP_STEPS = 5
-    SAVE_EVERY_STEPS = 20
-    LOG_EVERY_STEPS = 5
-    VALIDATION_LOSS_INTERVAL = 10
-    ACTION_METRIC_LOSS_INTERVAL = 10
-    MAX_TEST_BATCHES = 5
-    MAX_VAL_BATCHES = 20
+# if DRY_RUN:
+#     OUTPUT_DIR = Path("./outputs/smolvla_lora_sp_dry_run")
+#     BATCH_SIZE = 4
+#     GRAD_ACCUM_STEPS = 2
+#     MAX_STEPS = 20
+#     WARMUP_STEPS = 5
+#     SAVE_EVERY_STEPS = 20
+#     LOG_EVERY_STEPS = 5
+#     VALIDATION_LOSS_INTERVAL = 10
+#     ACTION_METRIC_LOSS_INTERVAL = 10
+#     MAX_TEST_BATCHES = 5
+#     MAX_VAL_BATCHES = 20
 # if DRY_RUN:
 #     OUTPUT_DIR = Path("./outputs/smolvla_lora_sp_30m_run")
 #     BATCH_SIZE = 4
@@ -104,6 +104,20 @@ if DRY_RUN:
 #     ACTION_METRIC_LOSS_INTERVAL = 100
 #     MAX_TEST_BATCHES = 25
 #     MAX_VAL_BATCHES = 100
+
+if DRY_RUN:
+    # OUTPUT_DIR = Path("./outputs/smolvla_lora_sp_dry_run_rank_32")
+    OUTPUT_DIR = Path("./outputs/smolvla_lora_sp_libero_train_rank_32")
+    BATCH_SIZE = 4
+    GRAD_ACCUM_STEPS = 8
+    MAX_STEPS = 20
+    WARMUP_STEPS = 5
+    SAVE_EVERY_STEPS = 20
+    LOG_EVERY_STEPS = 5
+    VALIDATION_LOSS_INTERVAL = 10
+    ACTION_METRIC_LOSS_INTERVAL = 10
+    MAX_TEST_BATCHES = 5
+    MAX_VAL_BATCHES = 20
 
 # LORA_SP_R = 16
 # LORA_SP_ALPHA = 32
@@ -578,10 +592,10 @@ def dump_stats(
         return
     STATS_DIR.mkdir(parents=True, exist_ok=True)
     if train_stats is not None:
-        with open(STATS_DIR / "lora_sp_train_evaluation_statistics.json", "w") as f:
+        with open(STATS_DIR / "lora_sp_rank_32_train_evaluation_statistics.json", "w") as f:
             json.dump(vars(train_stats), f, indent=4)
     if test_stats is not None:
-        with open(STATS_DIR / "lora_sp_test_evaluation_statistics.json", "w") as f:
+        with open(STATS_DIR / "lora_sp_rank_32_test_evaluation_statistics.json", "w") as f:
             json.dump(vars(test_stats), f, indent=4)
 
 
