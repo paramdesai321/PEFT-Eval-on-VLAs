@@ -1,10 +1,12 @@
 """Evaluate an NF4 QLoRA SmolVLA checkpoint in LIBERO/MuJoCo."""
+import tempfile
 import argparse
 import json
 import os
 import platform
 import random
 from pathlib import Path
+from lerobot.envs.configs import LiberoEnvConfig
 if platform.system() != 'Darwin':
     os.environ.setdefault('MUJOCO_GL', 'egl')
 
@@ -130,9 +132,22 @@ def goal_snapshot(raw_env):
 
 def install_ssr_tracker(vec):
     """Track final action state before LeRobot 0.4.4 performs internal reset."""
-    if vec.num_envs != 1 or not hasattr(vec, 'envs'):
-        raise RuntimeError('SSR tracker requires a synchronous single-environment rollout')
-    env = vec.envs[0].unwrapped
+    if vec.num_envs != 1 or getattr(vec, "use_async_envs", False):
+        raise RuntimeError(
+            "SSR tracker requires a synchronous single-environment rollout"
+        )
+
+    # Support both old and new LeRobot versions
+    inner_envs = getattr(vec, "envs", None)
+
+    if inner_envs is None:
+        inner_envs = getattr(vec, "_envs", None)
+
+    if inner_envs is None or len(inner_envs) != 1:
+        raise RuntimeError("Cannot access underlying LIBERO environment")
+
+    env = inner_envs[0]    
+
     original_step = env.step
     episodes = []
     steps = 0
@@ -241,7 +256,8 @@ def main():
     import bitsandbytes as bnb
     from peft import PeftModel
     from lerobot.configs.policies import PreTrainedConfig
-    from lerobot.envs.configs import LiberoEnv
+    #from lerobot.envs.configs import LiberoEnv
+    from lerobot.envs.configs import LiberoEnvConfig
     from lerobot.envs.factory import make_env, make_env_pre_post_processors
     from lerobot.policies.factory import make_pre_post_processors
     from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
@@ -255,8 +271,19 @@ def main():
     np.random.seed(args.start_seed)
     torch.manual_seed(args.start_seed)
     print(f'Checkpoint: {checkpoint}; device: {device}')
-    cfg = PreTrainedConfig.from_pretrained(str(checkpoint))
+    with (checkpoint / "config.json").open() as f:
+        config_data = json.load(f)
 
+    # Compatibility with LeRobot 0.4.4
+    for key in ("dtype", "pretrained_revision", "optimizer_fused"):
+        if key in config_data and config_data[key] is None:
+            config_data.pop(key)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        with open(Path(tmp_dir) / "config.json", "w") as f:
+            json.dump(config_data, f)
+
+        cfg = PreTrainedConfig.from_pretrained(tmp_dir)
     if not isinstance(cfg, SmolVLAConfig):
         raise TypeError(f"Expected SmolVLAConfig, got {type(cfg)}")
 
@@ -287,9 +314,18 @@ def main():
     print(f'NF4 quantized linear layers: {count}')
     # Load saved pipeline including local tokenizer artifact and normalization.
     pre, post = make_pre_post_processors(
-        policy.config, pretrained_path=str(checkpoint),
-        preprocessor_overrides={'device_processor': {'device': device}})
-    env_cfg = LiberoEnv(
+        policy.config,
+        pretrained_path=str(checkpoint),
+        preprocessor_overrides={
+            "device_processor": {
+                "device": device
+            },
+            "tokenizer_processor": {
+                "tokenizer_name": str(checkpoint / "tokenizer")
+            },
+        },
+    )
+    env_cfg = LiberoEnvConfig(
         task=args.task,
         task_ids=ids,
         init_states=True,
@@ -301,19 +337,29 @@ def main():
     videos = out / 'videos'
     videos.mkdir(exist_ok=True)
     envs = make_env(env_cfg, n_envs=1, use_async_envs=False)
-    try:
-        records = {(suite, task_id): install_ssr_tracker(vec)
-                   for suite, tasks in envs.items() for task_id, vec in tasks.items()}
-        with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            info = eval_policy_all(envs=envs, policy=policy, env_preprocessor=env_pre,
-                                   env_postprocessor=env_post, preprocessor=pre, postprocessor=post,
-                                   n_episodes=args.episodes, max_episodes_rendered=args.max_videos,
-                                   videos_dir=videos, start_seed=args.start_seed)
-        add_ssr_metrics(info, records, args.episodes)
-    finally:
-        for tasks in envs.values():
-            for env in tasks.values():
-                env.close()
+    for suite, tasks in envs.items():
+        for task_id, vec in tasks.items():
+            print("Suite:", suite)
+            print("Task:", task_id)
+            print("Vector type:", type(vec))
+            print("Number of envs:", getattr(vec, "num_envs", None))
+            print("Has envs:", hasattr(vec, "envs"))
+            print("Attributes:", vars(vec).keys())
+            print("Unwrapped type:", type(vec.unwrapped))
+            print("Unwrapped attributes:", vars(vec.unwrapped).keys())
+        try:
+            records = {(suite, task_id): install_ssr_tracker(vec)
+                       for suite, tasks in envs.items() for task_id, vec in tasks.items()}
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                info = eval_policy_all(envs=envs, policy=policy, env_preprocessor=env_pre,
+                                       env_postprocessor=env_post, preprocessor=pre, postprocessor=post,
+                                       n_episodes=args.episodes, max_episodes_rendered=args.max_videos,
+                                       videos_dir=videos, start_seed=args.start_seed)
+            add_ssr_metrics(info, records, args.episodes)
+        finally:
+            for tasks in envs.values():
+                for env in tasks.values():
+                    env.close()
     def encode(obj):
         if isinstance(obj, np.ndarray):
             return obj.tolist()
