@@ -5,7 +5,7 @@ import os
 import platform
 import random
 from pathlib import Path
-
+from lerobot.configs.policies import PreTrainedConfig
 if platform.system() != 'Darwin':
     os.environ.setdefault('MUJOCO_GL', 'egl')
 
@@ -80,119 +80,102 @@ def inspect_training_state(policy, checkpoint, torch, adapter_only):
         print('Explicit adapter-only evaluation; assuming all other weights were frozen.')
 
 
+def goal_snapshot(raw_env):
+    """Read BDDL goal predicates from the live LIBERO task domain."""
+    domain = raw_env.env
+    goals = domain.parsed_problem['goal_state']
+    if not goals:
+        raise RuntimeError('LIBERO task has no goal predicates; SSR undefined')
+    predicates = [dict(predicate=list(goal), satisfied=bool(domain._eval_predicate(goal)))
+                  for goal in goals]
+    return {'predicates': predicates,
+            'soft_success': sum(p['satisfied'] for p in predicates) / len(predicates)}
 
-class GoalProgress:
-    """Record final-state goal satisfaction, before any simulator autoreset."""
 
-    def __init__(self, env):
-        self.env = env
-        self.episodes = []
-        self.last = None
-        self.domain = None
-        self.original = None
-        self.had_override = False
-        self.override = None
-        self.reset_original = env.reset
-        self.step_original = env.step
-        env.reset = self.reset
-        env.step = self.step
+def install_ssr_tracker(vec):
+    """Track final action state before LeRobot 0.4.4 performs internal reset."""
+    if vec.num_envs != 1 or not hasattr(vec, 'envs'):
+        raise RuntimeError('SSR tracker requires a synchronous single-environment rollout')
+    env = vec.envs[0].unwrapped
+    original_step = env.step
+    episodes = []
+    steps = 0
+    horizon = int(env._max_episode_steps)
 
-    def attach(self):
-        # LeRobot LiberoEnv -> LIBERO OffScreenRenderEnv -> BDDL domain.
-        domain = self.env.unwrapped._env.env
-        if domain is self.domain:
-            return
-        self.detach()
-        self.domain = domain
-        self.original = domain.step
-        self.had_override = 'step' in vars(domain)
-        self.override = vars(domain).get('step')
+    def tracked_step(action):
+        nonlocal steps
+        raw = env._env
+        raw_step = raw.step
+        snapshots = []
 
-        def capture(action):
-            result = self.original(action)
-            goals = domain.parsed_problem['goal_state']
-            if not goals:
-                raise RuntimeError('SSR requires nonempty conjunctive BDDL goals')
-            satisfied = [bool(domain._eval_predicate(goal)) for goal in goals]
-            if self.last is None:
-                self.last = {'goals': [list(goal) for goal in goals],
-                         'satisfied': satisfied, 'score': sum(satisfied) / len(goals)}
+        def capture_step(*args, **kwargs):
+            result = raw_step(*args, **kwargs)
+            # The first raw step is the policy action. Later calls can be
+            # reset warm-up actions and must not overwrite its state.
+            if not snapshots:
+                snapshots.append(goal_snapshot(raw))
             return result
 
-        domain.step = capture
-
-    def detach(self):
-        if self.domain is not None:
-            if self.had_override:
-                self.domain.step = self.override
-            else:
-                del self.domain.step
-            self.domain = None
-
-    def reset(self, *args, **kwargs):
-        result = self.reset_original(*args, **kwargs)
-        self.attach()
+        raw.step = capture_step
+        try:
+            result = original_step(action)
+        finally:
+            raw.step = raw_step
+        if len(snapshots) != 1:
+            raise RuntimeError('Could not capture LIBERO action state for SSR')
+        _, _, terminated, truncated, info = result
+        steps += 1
+        if terminated or truncated or steps >= horizon:
+            record = snapshots[0]
+            record['episode_ix'] = len(episodes)
+            record['steps'] = steps
+            record['success'] = bool(info.get('is_success', False))
+            if record['success'] != (record['soft_success'] == 1.0):
+                raise RuntimeError('LIBERO success disagrees with goal predicates')
+            episodes.append(record)
+            steps = 0
         return result
 
-    def step(self, action):
-        self.attach()
-        self.last = None
-        result = self.step_original(action)
-        if self.last is None:
-            raise RuntimeError('SSR hook did not observe a simulator action')
-        # One synchronous environment and one rollout per eval batch.
-        # Keep the final action even when LeRobot stops at its own step limit.
-        self.active = self.last.copy()
-        self.active['success'] = bool(result[4]['is_success'])
-        if self.active['success'] != all(self.active['satisfied']):
-            raise RuntimeError('LIBERO success disagrees with BDDL goal conjunction')
-        return result
-
-    def finish(self):
-        if getattr(self, 'active', None) is not None:
-            self.episodes.append(self.active)
-            self.active = None
-
-    def close(self):
-        self.detach()
-        self.env.reset = self.reset_original
-        self.env.step = self.step_original
+    env.step = tracked_step
+    return episodes
 
 
-def install_progress(envs):
-    monitors = {}
-    for suite, tasks in envs.items():
-        for task_id, vec in tasks.items():
-            if len(vec.envs) != 1:
-                raise RuntimeError('SSR currently requires one synchronous environment')
-            monitor = GoalProgress(vec.envs[0])
-            # Vector resets mark rollout boundaries; internal LIBERO resets do not.
-            original_reset = vec.reset
-            def reset(*args, _original=original_reset, _monitor=monitor, **kwargs):
-                _monitor.finish()
-                return _original(*args, **kwargs)
-            vec.reset = reset
-            monitors[(suite, task_id)] = monitor
-    return monitors
-
-
-def summarize_progress(monitors, expected):
-    tasks = []
-    for (suite, task_id), monitor in monitors.items():
-        monitor.finish()
-        episodes = monitor.episodes
-        if len(episodes) != expected:
-            raise RuntimeError(f'{suite}/{task_id}: captured {len(episodes)} episodes, expected {expected}')
-        tasks.append({'suite': suite, 'task_id': task_id, 'n_episodes': len(episodes),
-                      'pc_ssr': 100 * sum(e['score'] for e in episodes) / len(episodes),
-                      'episodes': episodes})
-    all_episodes = [e for task in tasks for e in task['episodes']]
-    if not all_episodes:
-        raise RuntimeError('No SSR episodes captured')
-    return {'definition': 'final-state fraction of satisfied conjunctive BDDL goal predicates',
-            'pc_ssr': 100 * sum(e['score'] for e in all_episodes) / len(all_episodes),
-            'pc_success': 100 * sum(e['success'] for e in all_episodes) / len(all_episodes),
-            'n_episodes': len(all_episodes), 'tasks': tasks}
+def add_ssr_metrics(info, records, expected_episodes):
+    """Preserve native metrics and append episode-weighted SSR percentages."""
+    all_scores = []
+    group_scores = {}
+    seen = set()
+    for task in info['per_task']:
+        key = (task['task_group'], task['task_id'])
+        if key in seen:
+            raise RuntimeError(f'Duplicate task metrics: {key}')
+        seen.add(key)
+        episodes = records[key]
+        metrics = task['metrics']
+        successes = [bool(x) for x in metrics['successes']]
+        if len(episodes) != expected_episodes or len(successes) != expected_episodes:
+            raise RuntimeError(f'SSR episode count mismatch for {key}: {len(episodes)}')
+        if [ep['success'] for ep in episodes] != successes:
+            raise RuntimeError(f'SSR and native SR disagree for {key}')
+        scores = [ep['soft_success'] for ep in episodes]
+        metrics['pc_soft_success'] = 100 * sum(scores) / len(scores)
+        metrics['soft_success_episodes'] = episodes
+        group_scores.setdefault(key[0], []).extend(scores)
+        all_scores.extend(scores)
+    if seen != set(records) or not all_scores:
+        raise RuntimeError('Missing SSR task results')
+    for group, scores in group_scores.items():
+        aggregate = info['per_group'][group]
+        if len(scores) != aggregate['n_episodes']:
+            raise RuntimeError(f'SSR group count mismatch: {group}')
+        aggregate['pc_soft_success'] = 100 * sum(scores) / len(scores)
+    overall = info['overall']
+    if len(all_scores) != overall['n_episodes']:
+        raise RuntimeError('SSR overall episode count mismatch')
+    overall['pc_soft_success'] = 100 * sum(all_scores) / len(all_scores)
+    if overall['pc_soft_success'] + 1e-9 < overall['pc_success']:
+        raise RuntimeError('SSR cannot be less than SR')
+    info['ssr_definition'] = 'Mean fraction of BDDL goal predicates satisfied after the final policy action, multiplied by 100.'
 
 
 def main():
@@ -240,7 +223,12 @@ def main():
     np.random.seed(args.start_seed)
     torch.manual_seed(args.start_seed)
     print(f'Checkpoint: {checkpoint}; device: {device}')
-    cfg = SmolVLAConfig.from_pretrained(str(checkpoint))
+    cfg = PreTrainedConfig.from_pretrained(str(checkpoint))
+
+    if not isinstance(cfg, SmolVLAConfig):
+        raise TypeError(f"Expected SmolVLAConfig, got {type(cfg)}")
+
+    cfg.device = str(device)
     cfg.device = device
     adapter = checkpoint / 'lora_adapter'
     with (adapter / 'adapter_config.json').open() as f:
@@ -257,29 +245,28 @@ def main():
     pre, post = make_pre_post_processors(
         policy.config, pretrained_path=str(checkpoint),
         preprocessor_overrides={'device_processor': {'device': device}})
-    env_cfg = LiberoEnv(task=args.task, task_ids=ids, init_states=True,
-                        hard_reset=not args.soft_reset, control_mode=args.control_mode)
+    env_cfg = LiberoEnv(
+        task=args.task,
+        task_ids=ids,
+        init_states=True,
+        control_mode="relative",
+    )
     env_pre, env_post = make_env_pre_post_processors(env_cfg=env_cfg, policy_cfg=policy.config)
     out = args.output_dir or Path('eval_logs') / checkpoint.parent.name / checkpoint.name / args.task
     out.mkdir(parents=True, exist_ok=True)
     videos = out / 'videos'
     videos.mkdir(exist_ok=True)
     envs = make_env(env_cfg, n_envs=1, use_async_envs=False)
-    monitors = install_progress(envs)
     try:
+        records = {(suite, task_id): install_ssr_tracker(vec)
+                   for suite, tasks in envs.items() for task_id, vec in tasks.items()}
         with torch.no_grad():
             info = eval_policy_all(envs=envs, policy=policy, env_preprocessor=env_pre,
                                    env_postprocessor=env_post, preprocessor=pre, postprocessor=post,
                                    n_episodes=args.episodes, max_episodes_rendered=args.max_videos,
                                    videos_dir=videos, start_seed=args.start_seed)
-        progress = summarize_progress(monitors, args.episodes)
-        if abs(progress['pc_success'] - info['overall']['pc_success']) > 1e-5:
-            raise RuntimeError('SSR rollout success counts disagree with LeRobot SR')
-        info['soft_success'] = progress
-        info['overall']['pc_ssr'] = progress['pc_ssr']
+        add_ssr_metrics(info, records, args.episodes)
     finally:
-        for monitor in monitors.values():
-            monitor.close()
         for tasks in envs.values():
             for env in tasks.values():
                 env.close()
@@ -296,7 +283,7 @@ def main():
         json.dump(info, f, indent=2, default=encode)
     print(json.dumps(info['overall'], indent=2, default=encode))
     print(f"Overall SR: {info['overall']['pc_success']:.2f}%")
-    print(f"Overall SSR: {info['overall']['pc_ssr']:.2f}%")
+    print(f"Overall SSR: {info['overall']['pc_soft_success']:.2f}%")
     print(f'Results: {out / "eval_info.json"}')
 
 
