@@ -27,3 +27,4 @@ remote-sync-folder/files/*
 eval_logs/*
 PhaseLora/*
 run_up.log
+*.log
